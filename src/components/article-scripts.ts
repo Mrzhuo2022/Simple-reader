@@ -6,6 +6,7 @@
  */
 
 import intl from "react-intl-universal"
+import { FAILED_TRANSLATION_RE } from "../scripts/models/services/aiClient"
 
 /**
  * Snippet that sanitizes an arbitrary HTML string produced by the AI model
@@ -259,9 +260,10 @@ export function getMarkParagraphsScript(): string {
     })()`
 }
 
-// Detects whether a translated string is a failure marker. Mirrors the
-// markers written by translateTextByParagraph in aiClient.ts.
-const FAILED_RE = /\[\s*翻译失败\s*\]|\[\s*Translation failed\s*\]|翻译失败|translation\s*failed/i
+// Detects whether a translated string is a failure notice. The same rule as
+// on the host side (aiClient.isFailedTranslation), so a paragraph is rendered
+// as failed in the page exactly when the host treats it as failed.
+const FAILED_RE = new RegExp(FAILED_TRANSLATION_RE.source, "i")
 
 /**
  * Inserts multiple translated paragraphs in a single IPC round-trip.
@@ -314,8 +316,9 @@ export function getInsertTranslationsBatchScript(
                 div.textContent = failedLabel;
                 div.title = failedLabel;
                 div.addEventListener('click', () => {
-                    // Signal the host: re-run translation. The host polls this
-                    // flag via getFailedRetryFlagScript after a click lands.
+                    // Signal the host: re-run translation for the failed
+                    // paragraphs. The host polls this flag via
+                    // getFailedRetryFlagScript after a click lands.
                     window.__aiRetryFailed = true;
                     div.textContent = failedLabel + ' …';
                 });
@@ -333,9 +336,9 @@ export function getInsertTranslationsBatchScript(
 
 /**
  * Reads and clears the per-webview "user clicked retry on a failed paragraph"
- * flag. The host calls this on a short interval while a translation is shown
- * so it can re-run translation (which only re-fetches the failed paragraphs
- * since successful ones are served from cache).
+ * flag. The host polls this on a short interval while failed paragraphs are
+ * shown, then re-runs the translation for the failed ones only (the others
+ * are carried over from the previous run).
  */
 export function getFailedRetryFlagScript(): string {
     return `(() => {

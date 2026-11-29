@@ -9,10 +9,17 @@ import {
     AppThunk,
     platformCtrl,
     matchShortcut,
+    mapWithConcurrency,
 } from "../utils"
-import { RSSSource, updateSource, updateUnreadCounts } from "./source"
+import { RSSSource, recordSourceFetches, updateUnreadCounts } from "./source"
 import { FeedActionTypes, INIT_FEED, LOAD_MORE, dismissItems } from "./feed"
-import { pushNotification, setupAutoFetch, SettingsActionTypes, FREE_MEMORY } from "./app"
+import {
+    pushNotification,
+    setupAutoFetch,
+    SettingsActionTypes,
+    FREE_MEMORY,
+    pruneItemCache,
+} from "./app"
 import { getServiceHooks, syncWithService, ServiceActionTypes, SYNC_LOCAL_ITEMS } from "./service"
 
 /** A media enclosure attached to an RSS item (most commonly podcast audio). */
@@ -168,6 +175,7 @@ export const MARK_ALL_READ = "MARK_ALL_READ"
 export const MARK_UNREAD = "MARK_UNREAD"
 export const TOGGLE_STARRED = "TOGGLE_STARRED"
 export const TOGGLE_HIDDEN = "TOGGLE_HIDDEN"
+const CACHE_ITEM = "CACHE_ITEM"
 
 interface FetchItemsAction {
     type: typeof FETCH_ITEMS
@@ -206,6 +214,11 @@ interface ToggleHiddenAction {
     item: RSSItem
 }
 
+interface CacheItemAction {
+    type: typeof CACHE_ITEM
+    item: RSSItem
+}
+
 export type ItemActionTypes =
     | FetchItemsAction
     | MarkReadAction
@@ -213,6 +226,16 @@ export type ItemActionTypes =
     | MarkUnreadAction
     | ToggleStarredAction
     | ToggleHiddenAction
+    | CacheItemAction
+
+export async function readItemById(id: number): Promise<RSSItem | undefined> {
+    const [item] = await db.itemsDB.select().from(db.items).where(db.items._id.eq(id)).exec()
+    return item as RSSItem | undefined
+}
+
+export function cacheItem(item: RSSItem): ItemActionTypes {
+    return { type: CACHE_ITEM, item }
+}
 
 export function fetchItemsRequest(fetchCount = 0): ItemActionTypes {
     return {
@@ -248,20 +271,19 @@ export function fetchItemsIntermediate(): ItemActionTypes {
 }
 
 export async function insertItems(items: RSSItem[]): Promise<RSSItem[]> {
+    if (items.length === 0) return []
     items.sort((a, b) => a.date.getTime() - b.date.getTime())
     const rows = items.map(item => db.items.createRow(item))
     return (await db.itemsDB.insert().into(db.items).values(rows).exec()) as RSSItem[]
 }
 
+const MAX_CONCURRENT_FEEDS = 12
+
 export function fetchItems(background = false, sids: number[] = null): AppThunk<Promise<void>> {
     return async (dispatch, getState) => {
-        const promises = new Array<Promise<RSSItem[]>>()
         const initState = getState()
         if (!initState.app.fetchingItems && !initState.app.syncing) {
-            if (
-                sids === null ||
-                sids.filter(sid => initState.sources[sid].serviceRef !== undefined).length > 0
-            )
+            if (sids === null || sids.some(sid => Boolean(initState.sources[sid]?.serviceRef)))
                 await dispatch(syncWithService(background))
             const timenow = new Date().getTime()
             const sourcesState = getState().sources
@@ -274,55 +296,60 @@ export function fetchItems(background = false, sids: number[] = null): AppThunk<
                               (last > timenow || last + (s.fetchFrequency || 0) * 60000 <= timenow)
                           )
                       })
-                    : sids.map(sid => sourcesState[sid]).filter(s => !s.serviceRef)
-            for (const source of sources) {
-                const promise = RSSSource.fetchItems(source)
-                // The original promises are consumed by Promise.allSettled
-                // below; every derived chain needs its own catch, or each
-                // failing source emits unhandled rejections every cycle.
-                promise.then(
-                    () => dispatch(updateSource({ ...source, lastFetched: new Date() })),
-                    () => {}
-                )
-                promise.finally(() => dispatch(fetchItemsIntermediate())).catch(() => {})
-                promises.push(promise)
-            }
-            dispatch(fetchItemsRequest(promises.length))
-            const results = await Promise.allSettled(promises)
-            return await new Promise<void>((resolve, reject) => {
-                const items = new Array<RSSItem>()
-                results.map((r, i) => {
-                    if (r.status === "fulfilled") items.push(...r.value)
-                    else {
-                        console.warn(r.reason)
-                        dispatch(fetchItemsFailure(sources[i], r.reason))
+                    : [...new Set(sids)]
+                          .map(sid => sourcesState[sid])
+                          .filter(s => s && !s.serviceRef)
+            dispatch(fetchItemsRequest(sources.length))
+            const results = await mapWithConcurrency(
+                sources,
+                MAX_CONCURRENT_FEEDS,
+                async source => {
+                    try {
+                        if (getState().sources[source.sid]?.url !== source.url) return null
+                        return await RSSSource.fetchItems(source)
+                    } finally {
+                        dispatch(fetchItemsIntermediate())
                     }
-                })
-                insertItems(items)
-                    .then(inserted => {
-                        dispatch(fetchItemsSuccess(inserted.reverse(), getState().items))
-                        resolve()
-                        if (background) {
-                            for (const item of inserted) {
-                                if (item.notify) {
-                                    dispatch(pushNotification(item))
-                                }
-                            }
-                            if (inserted.length > 0) {
-                                window.utils.requestAttention()
-                            }
-                        } else {
-                            dispatch(dismissItems())
-                        }
-                        dispatch(setupAutoFetch())
-                    })
-                    .catch(err => {
-                        dispatch(fetchItemsSuccess([], getState().items))
-                        window.utils.showErrorBox("A database error has occurred.", String(err))
-                        console.error(err)
-                        reject(err)
-                    })
+                }
+            )
+            const items: RSSItem[] = []
+            const fetched: Pick<RSSSource, "sid" | "url" | "image">[] = []
+            results.forEach((result, index) => {
+                const source = sources[index]
+                if (getState().sources[source.sid]?.url !== source.url) return
+                if (result.status === "fulfilled") {
+                    if (!result.value) return
+                    items.push(...result.value.items)
+                    fetched.push({ sid: source.sid, url: source.url, image: result.value.image })
+                } else {
+                    console.warn(result.reason)
+                    dispatch(fetchItemsFailure(source, result.reason))
+                }
             })
+            let inserted: RSSItem[]
+            try {
+                inserted = await insertItems(items)
+            } catch (error) {
+                dispatch(fetchItemsSuccess([], getState().items))
+                dispatch(setupAutoFetch())
+                window.utils.showErrorBox("A database error has occurred.", String(error))
+                throw error
+            }
+            await dispatch(recordSourceFetches(fetched)).catch(error =>
+                console.error("Failed to record feed fetch times:", error)
+            )
+            inserted = inserted.filter(item => getState().sources[item.source]).reverse()
+            dispatch(fetchItemsSuccess(inserted, getState().items))
+            if (background) {
+                for (const item of inserted) {
+                    if (item.notify) dispatch(pushNotification(item))
+                }
+                if (inserted.length > 0) window.utils.requestAttention()
+            } else {
+                dispatch(dismissItems())
+            }
+            dispatch(pruneItemCache())
+            dispatch(setupAutoFetch())
         }
     }
 }
@@ -533,9 +560,12 @@ export function itemReducer(
     action: ItemActionTypes | FeedActionTypes | ServiceActionTypes | SettingsActionTypes
 ): ItemState {
     switch (action.type) {
+        case CACHE_ITEM:
+            return { ...state, [action.item._id]: action.item }
         case FETCH_ITEMS:
             switch (action.status) {
                 case ActionStatus.Success: {
+                    if (action.items.length === 0) return state
                     const newMap = {}
                     for (const i of action.items) {
                         newMap[i._id] = i
@@ -589,23 +619,22 @@ export function itemReducer(
             }
         }
         case SYNC_LOCAL_ITEMS: {
-            const nextState = { ...state }
+            let nextState = state
             for (const item of Object.values(state)) {
-                // Local rows also carry serviceRef, but as null; only
-                // remote items have a real service id to look up.
-                if (item.serviceRef) {
-                    const nextItem = { ...item }
-                    nextItem.hasRead = !action.unreadIds.has(item.serviceRef)
-                    nextItem.starred = action.starredIds.has(item.serviceRef)
-                    nextState[item._id] = nextItem
-                }
+                if (!item.serviceRef) continue
+                const hasRead = !action.unreadIds.has(item.serviceRef)
+                const starred = action.starredIds.has(item.serviceRef)
+                if (item.hasRead === hasRead && item.starred === starred) continue
+                if (nextState === state) nextState = { ...state }
+                nextState[item._id] = { ...item, hasRead, starred }
             }
             return nextState
         }
         case FREE_MEMORY: {
+            if (Object.keys(state).every(id => action.iids.has(Number(id)))) return state
             const nextState: ItemState = {}
-            for (const item of Object.values(state)) {
-                if (action.iids.has(item._id)) nextState[item._id] = item
+            for (const id of action.iids) {
+                if (state[id]) nextState[id] = state[id]
             }
             return nextState
         }

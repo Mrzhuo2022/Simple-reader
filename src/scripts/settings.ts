@@ -1,4 +1,5 @@
 import * as db from "./db"
+import type lf from "lovefield"
 import { IPartialTheme, loadTheme } from "@fluentui/react"
 import locales from "./i18n/_locales"
 import { ThemeSettings } from "../schema-types"
@@ -99,10 +100,129 @@ export async function exportAll() {
     }
 }
 
+/**
+ * Replace a table's contents in one transaction: a failed insert then rolls
+ * back its own delete instead of leaving the table empty.
+ */
+async function replaceTable(database: lf.Database, table: lf.schema.Table, rows: lf.Row[]) {
+    const queries: lf.query.Builder[] = [database.delete().from(table)]
+    if (rows.length > 0) queries.push(database.insert().into(table).values(rows))
+    await database.createTransaction().exec(queries)
+}
+
+function invalidBackup(): Error {
+    return new Error(intl.get("app.invalidBackup"))
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function backupDate(value: unknown): Date {
+    if (value instanceof Date && Number.isFinite(value.getTime())) return value
+    if (typeof value !== "string" && typeof value !== "number") throw invalidBackup()
+    const date = new Date(value)
+    if (!Number.isFinite(date.getTime())) throw invalidBackup()
+    return date
+}
+
+/** Read the line-based NeDB backup without writing to the live legacy database. */
+function readLegacyRows(value: unknown): Record<string, unknown>[] {
+    if (typeof value !== "string") throw invalidBackup()
+    const rows = new Map<string, Record<string, unknown>>()
+    for (const line of value.split("\n")) {
+        if (!line.trim()) continue
+        const row: unknown = JSON.parse(line, (_, entry) =>
+            isRecord(entry) && typeof entry.$$date === "number" ? new Date(entry.$$date) : entry
+        )
+        if (!isRecord(row)) throw invalidBackup()
+        if (row.$$indexCreated || row.$$indexRemoved) continue
+        if (typeof row._id !== "string" || !row._id) throw invalidBackup()
+        if (row.$$deleted === true) rows.delete(row._id)
+        else rows.set(row._id, row)
+    }
+    return [...rows.values()]
+}
+
+function prepareBackup(configs: Record<string, unknown>) {
+    const legacy = configs.lovefield === undefined
+    let backup = configs.lovefield
+    if (legacy) {
+        if (!isRecord(configs.nedb)) throw invalidBackup()
+        backup = {
+            sources: readLegacyRows(configs.nedb.sources),
+            items: readLegacyRows(configs.nedb.items),
+        }
+    }
+    if (!isRecord(backup) || !Array.isArray(backup.sources) || !Array.isArray(backup.items)) {
+        throw invalidBackup()
+    }
+
+    const sids = new Set<number>()
+    const urls = new Set<string>()
+    const sources = backup.sources.map(source => {
+        if (!isRecord(source)) throw invalidBackup()
+        const { sid, url, name } = source
+        if (
+            typeof sid !== "number" ||
+            !Number.isSafeInteger(sid) ||
+            sids.has(sid) ||
+            typeof url !== "string" ||
+            !url.trim() ||
+            urls.has(url) ||
+            typeof name !== "string"
+        )
+            throw invalidBackup()
+        sids.add(sid)
+        urls.add(url)
+        return db.sources.createRow({
+            ...source,
+            lastFetched: backupDate(source.lastFetched),
+            openTarget: source.openTarget ?? 0,
+            fetchFrequency: source.fetchFrequency ?? 0,
+            textDir: source.textDir ?? SourceTextDirection.LTR,
+            hidden: source.hidden ?? false,
+            serviceRef: source.serviceRef == null ? null : String(source.serviceRef),
+        })
+    })
+
+    const ids = new Set<number>()
+    const items = backup.items.map((item, index) => {
+        if (!isRecord(item)) throw invalidBackup()
+        const id = legacy ? index + 1 : item._id
+        if (
+            typeof id !== "number" ||
+            !Number.isSafeInteger(id) ||
+            ids.has(id) ||
+            typeof item.source !== "number" ||
+            !sids.has(item.source)
+        )
+            throw invalidBackup()
+        ids.add(id)
+        const date = backupDate(item.date)
+        return db.items.createRow({
+            ...item,
+            _id: id,
+            date,
+            fetchedDate: backupDate(item.fetchedDate ?? date),
+            title: item.title ?? intl.get("nav.untitled"),
+            link: item.link ?? "",
+            content: item.content ?? "",
+            snippet: item.snippet ?? "",
+            hasRead: item.hasRead ?? false,
+            starred: item.starred ?? false,
+            hidden: item.hidden ?? false,
+            notify: item.notify ?? false,
+            serviceRef: item.serviceRef == null ? null : String(item.serviceRef),
+        })
+    })
+    return { sources, items }
+}
+
 export async function importAll() {
     const filters = [{ name: intl.get("app.frData"), extensions: ["frdata"] }]
     const data = await window.utils.showOpenDialog(filters)
-    if (!data) return true
+    if (data == null) return true
     const confirmed = await window.utils.showMessageBox(
         intl.get("app.restore"),
         intl.get("app.confirmImport"),
@@ -112,46 +232,51 @@ export async function importAll() {
         "warning"
     )
     if (!confirmed) return true
-    const configs = JSON.parse(data)
-    await db.sourcesDB.delete().from(db.sources).exec()
-    await db.itemsDB.delete().from(db.items).exec()
-    if (configs.nedb) {
-        const openRequest = window.indexedDB.open("NeDB")
-        configs.useNeDB = true
-        openRequest.onsuccess = () => {
-            const db = openRequest.result
-            const objectStore = db.transaction("nedbdata", "readwrite").objectStore("nedbdata")
-            const requests = Object.entries(configs.nedb).map(([key, value]) => {
-                return objectStore.put(value, key)
-            })
-            const promises = requests.map(
-                req =>
-                    new Promise<void>((resolve, reject) => {
-                        req.onsuccess = () => resolve()
-                        req.onerror = () => reject()
-                    })
-            )
-            Promise.all(promises).then(() => {
-                delete configs.nedb
-                window.settings.setAll(configs)
-            })
+    let configs: unknown
+    let backup: ReturnType<typeof prepareBackup>
+    try {
+        configs = JSON.parse(data)
+        if (!isRecord(configs)) throw invalidBackup()
+        backup = prepareBackup(configs)
+    } catch {
+        throw invalidBackup()
+    }
+
+    const settings = { ...configs }
+    delete settings.lovefield
+    delete settings.nedb
+    delete settings.useNeDB
+    const oldSources = await db.sourcesDB.select().from(db.sources).exec()
+    const oldItems = await db.itemsDB.select().from(db.items).exec()
+    let sourcesReplaced = false
+    let itemsReplaced = false
+    try {
+        await replaceTable(db.sourcesDB, db.sources, backup.sources)
+        sourcesReplaced = true
+        await replaceTable(db.itemsDB, db.items, backup.items)
+        itemsReplaced = true
+        await window.settings.setAll(settings)
+    } catch (error) {
+        // Lovefield uses separate databases for sources and items. Restore any
+        // committed table if a later write or the settings import fails.
+        try {
+            if (sourcesReplaced) {
+                await replaceTable(
+                    db.sourcesDB,
+                    db.sources,
+                    oldSources.map(row => db.sources.createRow(row))
+                )
+            }
+        } finally {
+            if (itemsReplaced) {
+                await replaceTable(
+                    db.itemsDB,
+                    db.items,
+                    oldItems.map(row => db.items.createRow(row))
+                )
+            }
         }
-    } else {
-        const sRows = configs.lovefield.sources.map(s => {
-            s.lastFetched = new Date(s.lastFetched)
-            if (!s.textDir) s.textDir = SourceTextDirection.LTR
-            if (!s.hidden) s.hidden = false
-            return db.sources.createRow(s)
-        })
-        const iRows = configs.lovefield.items.map(i => {
-            i.date = new Date(i.date)
-            i.fetchedDate = new Date(i.fetchedDate)
-            return db.items.createRow(i)
-        })
-        await db.sourcesDB.insert().into(db.sources).values(sRows).exec()
-        await db.itemsDB.insert().into(db.items).values(iRows).exec()
-        delete configs.lovefield
-        window.settings.setAll(configs)
+        throw error
     }
     return false
 }

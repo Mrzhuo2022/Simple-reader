@@ -6,6 +6,7 @@ import {
     ContextMenuType,
     AppLogType,
     INIT_INTL,
+    MAX_LOGS,
     TOGGLE_MENU,
     TOGGLE_LOGS,
     TOGGLE_SETTINGS,
@@ -19,7 +20,7 @@ import { FETCH_ITEMS } from "../item"
 import { ActionStatus } from "../../utils"
 
 describe("appReducer", () => {
-    // The reducer mutates logMenu.logs in place, so use a fresh state per test
+    // Fresh state per test: several cases append to the state under test.
     let initial: AppState
     beforeEach(() => {
         initial = new AppState()
@@ -141,6 +142,35 @@ describe("appReducer", () => {
         expect(next.logMenu.logs).toHaveLength(1)
         expect(next.logMenu.logs[0].type).toBe(AppLogType.Article)
         expect(next.logMenu.notify).toBe(true)
+    })
+
+    it("appends logs into a new array instead of mutating the previous state", () => {
+        const notify = (iid: number) =>
+            ({ type: PUSH_NOTIFICATION, iid, title: `Title ${iid}`, source: "Source" } as never)
+        const first = appReducer(initial, notify(1))
+        const second = appReducer(first, notify(2))
+
+        expect(second.logMenu.logs).toHaveLength(2)
+        expect(second.logMenu.logs).not.toBe(first.logMenu.logs)
+        // The earlier states keep their own, untouched lists.
+        expect(initial.logMenu.logs).toHaveLength(0)
+        expect(first.logMenu.logs).toHaveLength(1)
+    })
+
+    it("caps the log list at MAX_LOGS, keeping the newest entries", () => {
+        let state = initial
+        for (let i = 0; i < MAX_LOGS + 5; i += 1) {
+            state = appReducer(state, {
+                type: PUSH_NOTIFICATION,
+                iid: i,
+                title: `Title ${i}`,
+                source: "Source",
+            } as never)
+        }
+        const titles = state.logMenu.logs.map(l => l.title)
+        expect(titles).toHaveLength(MAX_LOGS)
+        expect(titles[0]).toBe("Title 5")
+        expect(titles[MAX_LOGS - 1]).toBe(`Title ${MAX_LOGS + 4}`)
     })
 
     it("opens and closes context menus", () => {

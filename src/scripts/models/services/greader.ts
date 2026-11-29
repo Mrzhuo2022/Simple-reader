@@ -207,7 +207,7 @@ export const gReaderServiceHooks: ServiceHooks = {
 
     fetchItems: () => async (_, getState) => {
         const state = getState()
-        const configs = state.service as GReaderConfigs
+        const configs = { ...(state.service as GReaderConfigs) }
         const items = new Array<GReaderFetchedItems["items"][0]>()
         let fetchedItems: GReaderFetchedItems["items"]
         let continuation: string | undefined

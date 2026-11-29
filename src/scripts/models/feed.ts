@@ -11,6 +11,7 @@ import {
 import { ItemActionTypes, FETCH_ITEMS, RSSItem, TOGGLE_HIDDEN, applyItemReduction } from "./item"
 import { ActionStatus, AppThunk, mergeSortedArrays } from "../utils"
 import { PageActionTypes, SELECT_PAGE, PageType, APPLY_FILTER } from "./page"
+import { pruneItemCache } from "./app"
 
 export enum FilterType {
     None,
@@ -45,8 +46,7 @@ export class FeedFilter {
         if (!(type & FilterType.ShowNotStarred)) predicates.push(db.items.starred.eq(true))
         if (!(type & FilterType.ShowHidden)) predicates.push(db.items.hidden.eq(false))
         if (filter.search !== "") {
-            const flags = type & FilterType.CaseInsensitive ? "i" : ""
-            const regex = RegExp(filter.search, flags)
+            const regex = FeedFilter.searchPattern(filter)
             if (type & FilterType.FullSearch) {
                 // Include the full content column so searches reach the article
                 // body, not just the (often truncated/empty) title + snippet.
@@ -58,30 +58,45 @@ export class FeedFilter {
                     )
                 )
             } else {
-                predicates.push(db.items.title.match(regex))
+                if (type & FilterType.CreatorSearch) {
+                    const { creator } = db.items
+                    predicates.push(
+                        regex.test("")
+                            ? lf.op.or(creator.match(regex), creator.isNull())
+                            : creator.match(regex)
+                    )
+                } else {
+                    predicates.push(db.items.title.match(regex))
+                }
             }
         }
         return predicates
     }
 
-    static testItem(filter: FeedFilter, item: RSSItem) {
+    private static searchPattern({ search, type }: FeedFilter): RegExp | null {
+        return search ? new RegExp(search, type & FilterType.CaseInsensitive ? "i" : "") : null
+    }
+
+    static matcher(filter: FeedFilter): (item: RSSItem) => boolean {
+        const regex = FeedFilter.searchPattern(filter)
         const type = filter.type
-        let flag = true
-        if (!(type & FilterType.ShowRead)) flag = flag && !item.hasRead
-        if (!(type & FilterType.ShowNotStarred)) flag = flag && item.starred
-        if (!(type & FilterType.ShowHidden)) flag = flag && !item.hidden
-        if (filter.search !== "") {
-            const flags = type & FilterType.CaseInsensitive ? "i" : ""
-            const regex = RegExp(filter.search, flags)
+        const match = (value: string) => value != null && regex.test(value)
+        return item => {
+            if (!(type & FilterType.ShowRead) && item.hasRead) return false
+            if (!(type & FilterType.ShowNotStarred) && !item.starred) return false
+            if (!(type & FilterType.ShowHidden) && item.hidden) return false
+            if (!regex) return true
             if (type & FilterType.FullSearch) {
-                flag = flag && (regex.test(item.title) || regex.test(item.snippet) || regex.test(item.content || ""))
-            } else if (type & FilterType.CreatorSearch) {
-                flag = flag && regex.test(item.creator || "")
-            } else {
-                flag = flag && regex.test(item.title)
+                return match(item.title) || match(item.snippet) || match(item.content)
             }
+            return type & FilterType.CreatorSearch
+                ? regex.test(item.creator || "")
+                : match(item.title)
         }
-        return Boolean(flag)
+    }
+
+    static testItem(filter: FeedFilter, item: RSSItem) {
+        return FeedFilter.matcher(filter)(item)
     }
 }
 
@@ -90,6 +105,11 @@ export const SOURCE = "SOURCE"
 export const STARRED = "STARRED"
 
 const LOAD_QUANTITY = 50
+const RECENT_SEARCH_LIMIT = 768
+type ArticlePosition = Pick<RSSItem, "date" | "_id">
+const compareDates = (a: ArticlePosition, b: ArticlePosition) => b.date.getTime() - a.date.getTime()
+const compareArticles = (a: ArticlePosition, b: ArticlePosition) =>
+    compareDates(a, b) || b._id - a._id
 
 export class RSSFeed {
     _id: string
@@ -110,16 +130,59 @@ export class RSSFeed {
     }
 
     static async loadFeed(feed: RSSFeed, skip = 0): Promise<RSSItem[]> {
+        if (feed.sids.length === 0) return []
+        const end = skip + LOAD_QUANTITY
+        if (feed.filter.search && end <= RECENT_SEARCH_LIMIT) {
+            // The date index can retrieve a small recent window without evaluating
+            // a filter over the whole library. Fall back for sparse matches or a
+            // date tie that straddles the edge of the window.
+            const recent = (await db.itemsDB
+                .select()
+                .from(db.items)
+                .orderBy(db.items.date, lf.Order.DESC)
+                .limit(RECENT_SEARCH_LIMIT)
+                .exec()) as RSSItem[]
+            const sources = new Set(feed.sids)
+            const matches = FeedFilter.matcher(feed.filter)
+            const results = recent.filter(item => sources.has(item.source) && matches(item))
+            results.sort(compareArticles)
+            if (
+                recent.length < RECENT_SEARCH_LIMIT ||
+                (results.length >= end && results[end - 1].date > recent[recent.length - 1].date)
+            ) {
+                return results.slice(skip, end)
+            }
+        }
         const predicates = FeedFilter.toPredicates(feed.filter)
         predicates.push(db.items.source.in(feed.sids))
-        return (await db.itemsDB
+        const where = lf.op.and(...predicates)
+        if (!feed.filter.search) {
+            return (await db.itemsDB
+                .select()
+                .from(db.items)
+                .where(where)
+                .orderBy(db.items.date, lf.Order.DESC)
+                .skip(skip)
+                .limit(LOAD_QUANTITY)
+                .exec()) as RSSItem[]
+        }
+
+        // Sort result positions explicitly so equal timestamps have the same
+        // tie-breaker as the recent window. Retrieve the full rows for the page.
+        const positions = (await db.itemsDB
+            .select(db.items._id, db.items.date)
+            .from(db.items)
+            .where(where)
+            .exec()) as ArticlePosition[]
+        positions.sort(compareArticles)
+        const ids = positions.slice(skip, end).map(({ _id }) => _id)
+        if (ids.length === 0) return []
+        const rows = (await db.itemsDB
             .select()
             .from(db.items)
-            .where(lf.op.and.apply(null, predicates))
-            .orderBy(db.items.date, lf.Order.DESC)
-            .skip(skip)
-            .limit(LOAD_QUANTITY)
+            .where(db.items._id.in(ids))
             .exec()) as RSSItem[]
+        return rows.sort(compareArticles)
     }
 }
 
@@ -150,6 +213,7 @@ interface loadMoreAction {
     status: ActionStatus
     feed: RSSFeed
     items?: RSSItem[]
+    allLoaded?: boolean
     err?
 }
 
@@ -166,20 +230,16 @@ export function dismissItems(): AppThunk {
         const state = getState()
         const fid = state.page.feedId
         const feed = state.feeds[fid]
-        if (!feed) return
-        const filter = feed.filter
+        if (!feed?.loaded) return
+        const matches = FeedFilter.matcher(feed.filter)
         const iids = new Set<number>()
         for (const iid of feed.iids) {
             const item = state.items[iid]
-            if (!FeedFilter.testItem(filter, item)) {
+            if (!matches(item)) {
                 iids.add(iid)
             }
         }
-        dispatch({
-            type: DISMISS_ITEMS,
-            fid: fid,
-            iids: iids,
-        })
+        if (iids.size > 0) dispatch({ type: DISMISS_ITEMS, fid, iids })
     }
 }
 
@@ -214,25 +274,24 @@ export function initFeedFailure(err): FeedActionTypes {
 }
 
 export function initFeeds(force = false): AppThunk<Promise<void>> {
-    return (dispatch, getState) => {
+    return async (dispatch, getState) => {
         dispatch(initFeedsRequest())
-        const promises = new Array<Promise<void>>()
-        for (const feed of Object.values(getState().feeds)) {
-            if (!feed.loaded || force) {
-                const p = RSSFeed.loadFeed(feed)
-                    .then(items => {
-                        dispatch(initFeedSuccess(feed, items))
-                    })
-                    .catch(err => {
-                        console.error(err)
-                        dispatch(initFeedFailure(err))
-                    })
-                promises.push(p)
+        const { feeds, page } = getState()
+        const feed = feeds[page.feedId]
+        if (feed && (!feed.loaded || force)) {
+            try {
+                const items = await RSSFeed.loadFeed(feed)
+                const current = getState().feeds[feed._id]
+                if (current?.filter === feed.filter && current.sids === feed.sids) {
+                    dispatch(initFeedSuccess(feed, items))
+                    dispatch(pruneItemCache())
+                }
+            } catch (err) {
+                console.error(err)
+                dispatch(initFeedFailure(err))
             }
         }
-        return Promise.allSettled(promises).then(() => {
-            dispatch(initFeedsSuccess())
-        })
+        dispatch(initFeedsSuccess())
     }
 }
 
@@ -244,12 +303,17 @@ export function loadMoreRequest(feed: RSSFeed): FeedActionTypes {
     }
 }
 
-export function loadMoreSuccess(feed: RSSFeed, items: RSSItem[]): FeedActionTypes {
+export function loadMoreSuccess(
+    feed: RSSFeed,
+    items: RSSItem[],
+    allLoaded = items.length < LOAD_QUANTITY
+): FeedActionTypes {
     return {
         type: LOAD_MORE,
         status: ActionStatus.Success,
         feed: feed,
         items: items,
+        allLoaded,
     }
 }
 
@@ -264,19 +328,36 @@ export function loadMoreFailure(feed: RSSFeed, err): FeedActionTypes {
 
 export function loadMore(feed: RSSFeed): AppThunk<Promise<void>> {
     return (dispatch, getState) => {
-        if (feed.loaded && !feed.loading && !feed.allLoaded) {
+        if (
+            getState().feeds[feed._id] === feed &&
+            feed.loaded &&
+            !feed.loading &&
+            !feed.allLoaded
+        ) {
             dispatch(loadMoreRequest(feed))
             const state = getState()
-            const skipNum = feed.iids.filter(i =>
-                FeedFilter.testItem(feed.filter, state.items[i])
-            ).length
+            const matches = FeedFilter.matcher(feed.filter)
+            const skipNum = feed.iids.filter(i => matches(state.items[i])).length
             return RSSFeed.loadFeed(feed, skipNum)
                 .then(items => {
-                    dispatch(loadMoreSuccess(feed, items))
+                    const current = getState().feeds[feed._id]
+                    if (current?.filter === feed.filter && current.sids === feed.sids) {
+                        const existing = new Set(current.iids)
+                        dispatch(
+                            loadMoreSuccess(
+                                current,
+                                items.filter(item => !existing.has(item._id)),
+                                items.length < LOAD_QUANTITY
+                            )
+                        )
+                    }
                 })
                 .catch(e => {
                     console.error(e)
-                    dispatch(loadMoreFailure(feed, e))
+                    const current = getState().feeds[feed._id]
+                    if (current?.filter === feed.filter && current.sids === feed.sids) {
+                        dispatch(loadMoreFailure(current, e))
+                    }
                 })
         }
         return new Promise((_, reject) => {
@@ -338,6 +419,8 @@ export function feedReducer(
                 nextState[id] = {
                     ...feed,
                     filter: action.filter,
+                    loaded: false,
+                    loading: false,
                 }
             }
             return nextState
@@ -345,21 +428,23 @@ export function feedReducer(
         case FETCH_ITEMS:
             switch (action.status) {
                 case ActionStatus.Success: {
-                    const nextState = { ...state }
+                    if (action.items.length === 0) return state
+                    let nextState = state
                     for (const feed of Object.values(state)) {
                         if (feed.loaded) {
+                            const sources = new Set(feed.sids)
+                            const matches = FeedFilter.matcher(feed.filter)
                             const items = action.items.filter(
-                                i =>
-                                    feed.sids.includes(i.source) &&
-                                    FeedFilter.testItem(feed.filter, i)
+                                i => sources.has(i.source) && matches(i)
                             )
                             if (items.length > 0) {
                                 const oldItems = feed.iids.map(id => action.itemState[id])
                                 const nextItems = mergeSortedArrays(
                                     oldItems,
                                     items,
-                                    (a, b) => b.date.getTime() - a.date.getTime()
+                                    feed.filter.search ? compareArticles : compareDates
                                 )
+                                if (nextState === state) nextState = { ...state }
                                 nextState[feed._id] = {
                                     ...feed,
                                     iids: nextItems.map(i => i._id),
@@ -412,7 +497,7 @@ export function feedReducer(
                         [action.feed._id]: {
                             ...action.feed,
                             loading: false,
-                            allLoaded: action.items.length < LOAD_QUANTITY,
+                            allLoaded: action.allLoaded ?? action.items.length < LOAD_QUANTITY,
                             iids: [...action.feed.iids, ...action.items.map(i => i._id)],
                         },
                     }

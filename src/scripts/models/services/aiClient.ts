@@ -38,13 +38,35 @@ interface ModelsResponse {
 }
 
 /**
+ * Join the configured base URL with an API path. A trailing slash in the
+ * setting ("https://api.x.com/v1/") used to produce "//models", which most
+ * servers answer with 404.
+ */
+function apiUrl(config: AiConfig, path: string): string {
+    return config.baseUrl.replace(/\/+$/, "") + path
+}
+
+/**
+ * Whether a model reply is a failure notice rather than a translation. Only a
+ * reply that is nothing but such a notice counts — with or without the
+ * brackets this app writes, optionally followed by a reason. A translation
+ * that merely talks about a translation failure ("when the translation
+ * failed, the fallback ran") must not be mistaken for one.
+ */
+export const FAILED_TRANSLATION_RE =
+    /^\[?\s*(?:翻译失败|translation\s+failed)\s*(?:[:：][^\n]{0,200})?\]?\s*[.….!！。]*$/i
+export function isFailedTranslation(text: unknown): boolean {
+    return typeof text === "string" && FAILED_TRANSLATION_RE.test(text.trim())
+}
+
+/**
  * Fetch available models from the API
  * @param config AI configuration
  * @returns Array of model IDs
  */
 export async function listModels(config: AiConfig, signal?: AbortSignal): Promise<string[]> {
     try {
-        const url = `${config.baseUrl}/models`
+        const url = apiUrl(config, "/models")
         const response = await fetch(url, {
             method: "GET",
             headers: {
@@ -102,7 +124,7 @@ export async function chatCompletion(
     signal?: AbortSignal
 ): Promise<string> {
     try {
-        const url = `${config.baseUrl}/chat/completions`
+        const url = apiUrl(config, "/chat/completions")
         const body = {
             model: request.model || config.defaultModel,
             messages: request.messages,
@@ -217,6 +239,7 @@ export async function translateText(
     targetLang: "zh" | "en",
     signal?: AbortSignal
 ): Promise<string> {
+    const language = targetLang === "zh" ? "简体中文" : "英语"
     const defaultPrompt = `你是一个专业的翻译助手。输入可能包含 HTML，请严格遵循：
 - 仅翻译可见文本内容
 - 绝对不要翻译 <pre>、<code> 等代码块中的内容，保留原文
@@ -224,7 +247,7 @@ export async function translateText(
 - 不要添加任何解释、注释或多余文本
 - 仅输出译文内容（可包含原有 HTML 标签），不要包裹额外容器`
 
-    const systemPrompt = config.prompts?.translation || defaultPrompt
+    const systemPrompt = `${config.prompts?.translation || defaultPrompt}\n请将正文翻译为${language}。`
 
     return await chatCompletion(
         config,
@@ -262,7 +285,14 @@ Return ONLY a valid JSON array of strings.
 Maintain the exact same number of elements.
 Do not wrap the output in markdown code blocks.
 Preserve any HTML tags in the source texts.`
-    const systemPrompt = config.prompts?.translation || defaultBatchPrompt
+    // A custom prompt is written for a single text. For a batch it is still
+    // the translation instruction, but the reply has to be a JSON array, so
+    // the array protocol is spelled out after it. A reply that ignores the
+    // protocol falls back to one request per paragraph below.
+    const language = targetLang === "zh" ? "Simplified Chinese" : "English"
+    const batchProtocol = `The user message is a JSON array of ${texts.length} text strings. Translate every element into ${language} and return ONLY a valid JSON array of ${texts.length} strings, in the same order. Do not wrap the output in markdown code blocks. Preserve any HTML tags in the source texts.`
+    const customPrompt = config.prompts?.translation
+    const systemPrompt = customPrompt ? `${customPrompt}\n\n${batchProtocol}` : defaultBatchPrompt
 
     const content = JSON.stringify(texts)
     const responseRaw = await chatCompletion(
@@ -292,7 +322,10 @@ Preserve any HTML tags in the source texts.`
             throw new Error(
                 `Response length mismatch: expected ${texts.length}, got ${parsed.length}`
             )
-        return parsed.map(s => String(s))
+        if (parsed.some(value => typeof value !== "string" || !value.trim())) {
+            throw new Error("Batch response contains an empty or non-text translation")
+        }
+        return parsed
     } catch (e) {
         console.warn("Batch translation JSON parse failed, falling back to sequential:", e)
         // Fallback: sequential translation if batch fails
@@ -309,6 +342,10 @@ Preserve any HTML tags in the source texts.`
  * @param config AI configuration
  * @param paragraphs List of paragraphs to translate
  * @param onParagraphTranslated Callback for each translated paragraph
+ * @param signal Abort signal
+ * @param forcedTargetLang Target language, overriding the detection from the first paragraph
+ * @param skip Indexes of paragraphs that already have a translation (a retry
+ *   only re-requests the failed ones). They keep their slot in the results.
  * @returns Array of translated paragraphs
  */
 export async function translateTextByParagraph(
@@ -316,7 +353,8 @@ export async function translateTextByParagraph(
     paragraphs: string[],
     onParagraphTranslated?: (index: number, translated: string) => void,
     signal?: AbortSignal,
-    forcedTargetLang?: "zh" | "en"
+    forcedTargetLang?: "zh" | "en",
+    skip?: Set<number>
 ): Promise<Array<{ original: string; translated: string }>> {
     // Initialize results with empty translations
     const results: Array<{ original: string; translated: string }> = paragraphs.map(p => ({
@@ -345,6 +383,7 @@ export async function translateTextByParagraph(
     let currentBatchLen = 0
 
     for (let i = 0; i < paragraphs.length; i++) {
+        if (skip?.has(i)) continue
         const p = paragraphs[i]
         const len = p.length
 
@@ -392,10 +431,12 @@ export async function translateTextByParagraph(
                     signal
                 )
 
-                // Validation：如果翻译结果包含“翻译失败/translation failed”等提示，则记录明确的段落索引并触发重试
+                // A reply that is nothing but a failure notice means the
+                // model gave up on this batch: record which paragraph and
+                // retry. Translations that merely mention a failure pass.
                 for (let idx = 0; idx < translatedTexts.length; idx++) {
                     const t = translatedTexts[idx]
-                    if (/(?:\[\s*翻译失败\s*\]|翻译失败|translation\s*failed)/i.test(t)) {
+                    if (!t.trim() || isFailedTranslation(t)) {
                         const paragraphIndex = batch.indices[idx]
                         console.warn(`Translation failed for paragraph ${paragraphIndex}`)
                         // Trigger retry by throwing; the catch below handles it.
@@ -469,10 +510,11 @@ export async function translateTextByParagraph(
 
         const p = processBatch(batch)
         activePromises.push(p)
-        p.finally(() => {
+        const remove = () => {
             const idx = activePromises.indexOf(p)
             if (idx > -1) activePromises.splice(idx, 1)
-        })
+        }
+        p.then(remove, remove)
     }
 
     // Wait for all remaining. allSettled so a stray reject (shouldn't happen)

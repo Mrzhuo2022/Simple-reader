@@ -15,7 +15,13 @@ import {
 import SourceIcon from "./utils/source-icon"
 import { RSSSource, SourceOpenTarget, SourceTextDirection } from "../scripts/models/source"
 import { shareSubmenu } from "./context-menu"
-import { platformCtrl, decodeFetchResponse, matchShortcut } from "../scripts/utils"
+import {
+    platformCtrl,
+    decodeFetchResponse,
+    matchShortcut,
+    isTypingInWebpage,
+    urlTest,
+} from "../scripts/utils"
 import { getEffectiveItem as buildEffectiveItem } from "./utils/effective-item"
 import { ArticleAIHandler, ArticleAIState } from "./article-ai"
 import * as ArticleScripts from "./article-scripts"
@@ -52,6 +58,7 @@ interface ArticleState extends ArticleAIState {
 class Article extends React.Component<ArticleProps, ArticleState> {
     private webview: Electron.WebviewTag | null = null
     private aiHandler: ArticleAIHandler | null = null
+    private fullContentRequest: AbortController | null = null
     private unmounted: boolean = false
     // Cache for the computed webview src. Building it runs renderToString +
     // encodeURIComponent over the whole article body, so we only recompute when
@@ -63,8 +70,11 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         this.state = {
             fontFamily: window.settings.getFont(),
             fontSize: window.settings.getFontSize(),
-            loadWebpage: props.source.openTarget === SourceOpenTarget.Webpage,
-            loadFull: props.source.openTarget === SourceOpenTarget.FullContent,
+            loadWebpage:
+                props.source.openTarget === SourceOpenTarget.Webpage && urlTest(props.item.link),
+            loadFull:
+                props.source.openTarget === SourceOpenTarget.FullContent &&
+                urlTest(props.item.link),
             fullContent: "",
             loaded: false,
             error: false,
@@ -80,11 +90,6 @@ class Article extends React.Component<ArticleProps, ArticleState> {
             translationTotal: 0,
             translationRunId: 0,
         }
-        
-        
-        if (props.source.openTarget === SourceOpenTarget.FullContent) {
-            this.loadFull().catch(e => console.error("loadFull failed:", e))
-        }
     }
 
     componentDidMount = () => {
@@ -94,7 +99,8 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         window.utils.addWebviewErrorListener(this.webviewError)
         this.initWebviewReference()
         this.initAIHandler()
-        
+        if (this.state.loadFull) void this.loadFull()
+
         const effectiveItem = this.getEffectiveItem()
         if (effectiveItem.autoFullText && !this.state.loadFull) {
             this.toggleFull()
@@ -105,10 +111,16 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         if (prevProps.item._id !== this.props.item._id) {
             // Article changed - cleanup and reset
             this.cleanupAIHandler()
+            this.fullContentRequest?.abort()
+            const canLoadUrl = this.canLoadFullFromUrl()
             this.setState(
                 {
-                    loadWebpage: this.props.source.openTarget === SourceOpenTarget.Webpage,
-                    loadFull: this.props.source.openTarget === SourceOpenTarget.FullContent,
+                    loadWebpage:
+                        this.props.source.openTarget === SourceOpenTarget.Webpage && canLoadUrl,
+                    loadFull:
+                        this.props.source.openTarget === SourceOpenTarget.FullContent && canLoadUrl,
+                    loaded: false,
+                    error: false,
                     aiSummary: "",
                     aiSummaryLoading: false,
                     showSummary: false,
@@ -123,42 +135,47 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                 },
                 () => {
                     this.initAIHandler()
+                    if (this.state.loadFull) void this.loadFull()
                     const effectiveItem = this.getEffectiveItem()
                     if (effectiveItem.autoFullText && !this.state.loadFull) {
                         this.toggleFull()
                     }
                 }
             )
-            if (this.props.source.openTarget === SourceOpenTarget.FullContent) {
-                this.loadFull().catch(e => console.error("loadFull failed:", e))
-            }
+            this.initWebviewReference()
+            return
         }
-        
+
         // Handle full content changes
         if (
             prevState.loadFull !== this.state.loadFull ||
             (this.state.loadFull && prevState.fullContent !== this.state.fullContent)
         ) {
             if (this.state.showTranslation && this.aiHandler) {
-                this.aiHandler.translateArticle(this.state.fullContent).catch(err =>
-                    console.warn("re-translate after full content change:", err)
-                )
+                this.aiHandler
+                    .translateArticle(this.state.fullContent)
+                    .catch(err => console.warn("re-translate after full content change:", err))
             }
             if (this.state.aiSummary && this.aiHandler) {
                 this.aiHandler.ensureSummaryInjected()
             }
         }
-        
+
         // Monitor aiSummary changes for auto-injection
-        if (prevState.aiSummary !== this.state.aiSummary && this.state.aiSummary && this.aiHandler) {
+        if (
+            prevState.aiSummary !== this.state.aiSummary &&
+            this.state.aiSummary &&
+            this.aiHandler
+        ) {
             this.aiHandler.ensureSummaryInjected()
         }
-        
+
         this.initWebviewReference()
     }
 
     componentWillUnmount = () => {
         this.unmounted = true
+        this.fullContentRequest?.abort()
         if (this.webview) {
             this.webview.removeEventListener("did-stop-loading", this.webviewLoaded)
         }
@@ -176,18 +193,22 @@ class Article extends React.Component<ArticleProps, ArticleState> {
     // --- AI Handler Initialization ---
 
     private initAIHandler = () => {
-        this.aiHandler = new ArticleAIHandler(
+        const itemId = this.props.item._id
+        const isCurrent = () => this.aiHandler === handler && this.props.item._id === itemId
+        const handler = new ArticleAIHandler(
             {
-                executeScript: <T = unknown>(code: string) => this.webviewExec<T>(code),
+                executeScript: <T,>(code: string) =>
+                    isCurrent() ? this.webviewExec<T>(code) : Promise.resolve(null),
             },
             () => this.props.item,
             () => this.props.source,
             () => this.getAIState(),
-            (partial) => this.updateAIState(partial)
+            partial => {
+                if (isCurrent()) this.updateAIState(partial)
+            }
         )
-        
-        // Load cached AI content
-        this.aiHandler.loadAICache()
+        this.aiHandler = handler
+        handler.loadAICache()
     }
 
     private cleanupAIHandler = () => {
@@ -234,13 +255,20 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                     `#refocus div[data-iid="${this.props.item._id}"]`
                 ) as HTMLElement
                 if (card && "scrollIntoViewIfNeeded" in card) {
-                    (card as HTMLElement & { scrollIntoViewIfNeeded: () => void }).scrollIntoViewIfNeeded()
+                    ;(
+                        card as HTMLElement & { scrollIntoViewIfNeeded: () => void }
+                    ).scrollIntoViewIfNeeded()
                 }
             }
         }
     }
 
-    private webviewExec = async <T = unknown>(code: string): Promise<T | null> => {
+    /**
+     * Runs a script in the article webview; resolves null when that is not
+     * possible. A method rather than an arrow property: a generic arrow
+     * function reads as JSX in a .tsx file, which prettier refuses to parse.
+     */
+    private async webviewExec<T = unknown>(code: string): Promise<T | null> {
         if (!this.webview || this.unmounted) return null
         try {
             return await (
@@ -266,38 +294,40 @@ class Article extends React.Component<ArticleProps, ArticleState> {
             this.injectCodeBlockStyles().catch(console.warn)
             this.injectReadingProgress().catch(console.warn)
 
-            if (!this.aiHandler) return
-            
+            const handler = this.aiHandler
+            if (!handler) return
+
             // Inject AI summary if available, then sync its visibility
             if (this.state.aiSummary) {
-                this.aiHandler.ensureSummaryInjected()
-                    .then(() => this.aiHandler!.setSummaryVisibility(this.state.showSummary))
-                    .catch(err => console.warn("inject AI summary after webview loaded failed:", err))
+                handler
+                    .ensureSummaryInjected()
+                    .then(() => handler.setSummaryVisibility(this.state.showSummary))
+                    .catch(err =>
+                        console.warn("inject AI summary after webview loaded failed:", err)
+                    )
             }
-            
+
             // Handle translation injection
             if (this.state.showTranslation) {
                 if (this.state.aiTranslation.length > 0) {
-                    this.aiHandler.injectCachedTranslations().catch(err =>
-                        console.warn("inject cached translations failed:", err)
-                    )
+                    this.aiHandler
+                        .injectCachedTranslations()
+                        .catch(err => console.warn("inject cached translations failed:", err))
                 }
                 if (this.state.titleTranslation) {
-                    this.aiHandler.injectTitleTranslation(this.state.titleTranslation).catch(err =>
-                        console.warn("inject title translation failed:", err)
-                    )
+                    this.aiHandler
+                        .injectTitleTranslation(this.state.titleTranslation)
+                        .catch(err => console.warn("inject title translation failed:", err))
                 }
                 if (this.state.aiTranslation.length === 0 && !this.state.translationLoading) {
-                    this.aiHandler.translateArticle(this.state.fullContent).catch(err =>
-                        console.warn("translate after webviewLoaded failed:", err)
-                    )
+                    this.aiHandler
+                        .translateArticle(this.state.fullContent)
+                        .catch(err => console.warn("translate after webviewLoaded failed:", err))
                 }
             }
-            
+
             // Auto-run AI features if configured
-            this.aiHandler.maybeAutoRunAI().catch(e =>
-                console.warn("[AI] auto-run failed:", e)
-            )
+            this.aiHandler.maybeAutoRunAI().catch(e => console.warn("[AI] auto-run failed:", e))
         })
     }
 
@@ -306,7 +336,9 @@ class Article extends React.Component<ArticleProps, ArticleState> {
     }
 
     private webviewReload = () => {
-        if (this.webview) {
+        if (this.state.loadFull && !this.state.fullContent) {
+            void this.loadFull()
+        } else if (this.webview) {
             this.setState({ loaded: false, error: false })
             this.webview.reload()
         } else if (this.state.loadFull) {
@@ -325,8 +357,25 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         }
     }
 
+    /** A key pressed inside the webview, as the app's own shortcut handlers expect it. */
+    private toKeyboardEvent = (input: Electron.Input) =>
+        new KeyboardEvent("keydown", {
+            code: input.code,
+            key: input.key,
+            shiftKey: input.shift,
+            altKey: input.alt,
+            ctrlKey: input.control,
+            metaKey: input.meta,
+            repeat: input.isAutoRepeat,
+            bubbles: true,
+        })
+
     private keyDownHandler = (input: Electron.Input) => {
         if (input.type !== "keyDown") return
+        // In webpage mode the webview is a real site with its own inputs: an
+        // unmodified key press is the user typing or scrolling there, and
+        // must not act as a shortcut (hide, star, toggle the view, ...).
+        const typing = isTypingInWebpage(input, this.state.loadWebpage)
 
         let shortcuts: import("../schema-types").Shortcuts | null = null
         try {
@@ -352,6 +401,8 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                 this.props.dismiss()
                 return
             }
+            // Everything below is bound to keys the user may be typing.
+            if (typing) return
             if (isMatch(shortcuts.prevItem, input)) {
                 this.props.offsetItem(-1)
                 return
@@ -383,22 +434,17 @@ class Article extends React.Component<ArticleProps, ArticleState> {
             }
 
             // Item shortcuts
-            const keyboardEvent = new KeyboardEvent("keydown", {
-                code: input.code,
-                key: input.key,
-                shiftKey: input.shift,
-                altKey: input.alt,
-                ctrlKey: input.control,
-                metaKey: input.meta,
-                repeat: input.isAutoRepeat,
-                bubbles: true,
-            })
+            const keyboardEvent = this.toKeyboardEvent(input)
             this.props.shortcuts(this.props.item, keyboardEvent)
             document.dispatchEvent(keyboardEvent)
             return
         }
 
         // Fallback to legacy key bindings
+        if (typing) {
+            if (input.key === "Escape") this.props.dismiss()
+            return
+        }
         switch (input.key) {
             case "Escape":
                 this.props.dismiss()
@@ -420,16 +466,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                 if (!input.meta) this.props.toggleHidden(this.props.item)
                 break
             default: {
-                const keyboardEvent = new KeyboardEvent("keydown", {
-                    code: input.code,
-                    key: input.key,
-                    shiftKey: input.shift,
-                    altKey: input.alt,
-                    ctrlKey: input.control,
-                    metaKey: input.meta,
-                    repeat: input.isAutoRepeat,
-                    bubbles: true,
-                })
+                const keyboardEvent = this.toKeyboardEvent(input)
                 this.props.shortcuts(this.props.item, keyboardEvent)
                 document.dispatchEvent(keyboardEvent)
                 break
@@ -570,42 +607,46 @@ class Article extends React.Component<ArticleProps, ArticleState> {
     private toggleWebpage = () => {
         if (this.state.loadWebpage) {
             this.setState({ loadWebpage: false })
-        } else if (
-            this.props.item.link.startsWith("https://") ||
-            this.props.item.link.startsWith("http://")
-        ) {
+        } else if (urlTest(this.props.item.link)) {
+            this.fullContentRequest?.abort()
             this.setState({ loadWebpage: true, loadFull: false })
         }
     }
 
     private toggleFull = () => {
         if (this.state.loadFull) {
+            this.fullContentRequest?.abort()
             this.setState({ loadFull: false })
         } else if (this.canLoadFullFromUrl()) {
             this.setState({ loadFull: true, loadWebpage: false })
-            this.loadFull().catch(e => console.error("loadFull failed:", e))
+            void this.loadFull()
         }
     }
 
-    private canLoadFullFromUrl = (): boolean => {
-        const link = this.props.item.link || ""
-        return link.startsWith("https://") || link.startsWith("http://")
-    }
+    private canLoadFullFromUrl = (): boolean => urlTest(this.props.item.link)
 
     private loadFull = async () => {
+        this.fullContentRequest?.abort()
+        const request = new AbortController()
+        this.fullContentRequest = request
+        const itemId = this.props.item._id
+        const isCurrent = () => !request.signal.aborted && this.props.item._id === itemId
         this.setState({ fullContent: "", loaded: false, error: false })
         const link = this.props.item.link
         try {
-            const result = await fetch(link)
+            const result = await fetch(link, {
+                credentials: "omit",
+                signal: AbortSignal.any([request.signal, AbortSignal.timeout(30000)]),
+            })
             if (!result || !result.ok) throw new Error(`HTTP ${result?.status || "error"}`)
             const html = await decodeFetchResponse(result, true)
-            if (!this.unmounted && link === this.props.item.link) {
+            if (!html.trim()) throw new Error("Empty article")
+            if (isCurrent()) {
                 this.setState({ fullContent: html, loaded: true })
             }
         } catch (err) {
-            const error = err as Error
-            console.error("[Article] Load full content failed:", error.message || error)
-            if (!this.unmounted && link === this.props.item.link) {
+            if (isCurrent()) {
+                console.error("[Article] Load full content failed:", err)
                 this.setState({
                     loaded: true,
                     error: true,
@@ -616,12 +657,6 @@ class Article extends React.Component<ArticleProps, ArticleState> {
     }
 
     // --- AI Feature Handlers ---
-
-    private generateSummary = async (opts?: { force?: boolean }) => {
-        if (this.aiHandler) {
-            await this.aiHandler.generateSummary(this.state.fullContent, opts)
-        }
-    }
 
     private toggleSummary = async () => {
         if (this.aiHandler) {
@@ -664,9 +699,8 @@ class Article extends React.Component<ArticleProps, ArticleState> {
     }
 
     private articleView = () => {
-        const articleContent = this.state.loadFull
-            ? this.state.fullContent
-            : this.props.item.content || this.props.item.snippet || ""
+        const feedContent = this.props.item.content || this.props.item.snippet || ""
+        const articleContent = this.state.loadFull ? this.state.fullContent : feedContent
 
         // Signature covers every input that affects the generated URL. If none
         // changed since the last call, reuse the cached URL and skip the
@@ -674,6 +708,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         const sig = [
             this.state.loadFull ? "1" : "0",
             articleContent,
+            this.state.loadFull ? feedContent : "",
             this.props.item.title,
             String(this.props.item.date.getTime()),
             this.props.locale,
@@ -699,8 +734,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                                 href={this.props.item.link}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                title={intl.get("article.openOriginal")}
-                            >
+                                title={intl.get("article.openOriginal")}>
                                 {this.props.item.title}
                             </a>
                         ) : (
@@ -716,10 +750,15 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                 </>
             )
         )
+        // The link is data: unencoded, a "#" in it started the URL fragment
+        // and dropped everything after it (the loadFull flag), and a stray
+        // "%" made the article page's own decoding throw.
         const url = `article/article.html?a=${a}&h=${h}&f=${encodeURIComponent(
             this.state.fontFamily
-        )}&s=${this.state.fontSize}&d=${this.props.source.textDir}&u=${this.props.item.link}&m=${
-            this.state.loadFull ? 1 : 0
+        )}&s=${this.state.fontSize}&d=${this.props.source.textDir}&u=${encodeURIComponent(
+            this.props.item.link
+        )}&m=${this.state.loadFull ? 1 : 0}${
+            this.state.loadFull ? `&fallback=${encodeURIComponent(feedContent)}` : ""
         }`
         this.articleViewCache = { sig, url }
         return url
@@ -833,8 +872,6 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                     allowpopups={"true" as unknown as boolean}
                     // eslint-disable-next-line react/no-unknown-property
                     webpreferences="contextIsolation,disableDialogs,autoplayPolicy=document-user-activation-required"
-                    // eslint-disable-next-line react/no-unknown-property
-                    partition={this.state.loadWebpage ? "sandbox" : undefined}
                 />
             )}
             {this.state.error && (
@@ -842,8 +879,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                     className="error-prompt"
                     verticalAlign="center"
                     horizontalAlign="center"
-                    tokens={{ childrenGap: 12 }}
-                >
+                    tokens={{ childrenGap: 12 }}>
                     <Icon iconName="HeartBroken" style={{ fontSize: 32 }} />
                     <Stack horizontal horizontalAlign="center" tokens={{ childrenGap: 7 }}>
                         <small>{intl.get("article.error")}</small>

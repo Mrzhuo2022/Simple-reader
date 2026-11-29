@@ -1,6 +1,5 @@
-import { app } from "electron"
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-import https = require("https")
+import { net } from "electron"
+import packageInfo from "../../package.json"
 import { store } from "./settings"
 
 // GitHub release that this binary was built from. We compare the latest
@@ -50,73 +49,33 @@ function compareVersions(a: string, b: string): number {
     return 0
 }
 
-/**
- * Read the app version from package.json (same logic as utils.getAppVersion),
- * so dev builds report the real app version instead of the Electron version.
- */
-function getAppVersion(): string {
+async function fetchLatestRelease(): Promise<{ tag: string; url: string } | null> {
     try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const pkg = require("../../package.json")
-        if (pkg && typeof pkg.version === "string") return pkg.version
-    } catch {
-        /* fall through */
-    }
-    return app.getVersion()
-}
-function fetchLatestRelease(): Promise<{ tag: string; url: string } | null> {
-    return new Promise(resolve => {
-        const req = https.request(
-            LATEST_URL,
-            {
-                method: "GET",
-                headers: {
-                    "User-Agent": "Simple-Reader-Updater",
-                    "Accept": "application/vnd.github+json",
-                },
+        // Electron's network stack rather than Node's https: it goes through
+        // the default session, so the proxy the user configured for feeds
+        // (PAC or system) applies to this request too.
+        const response = await net.fetch(LATEST_URL, {
+            headers: {
+                "User-Agent": "Simple-Reader-Updater",
+                "Accept": "application/vnd.github+json",
             },
-            response => {
-                // 404 means there's no "latest" release yet (only drafts/prereleases).
-                if (response.statusCode !== 200) {
-                    resolve(null)
-                    response.resume()
-                    return
-                }
-                let body = ""
-                response.setEncoding("utf8")
-                response.on("data", (chunk: string) => {
-                    body += chunk
-                })
-                response.on("end", () => {
-                    try {
-                        const data = JSON.parse(body)
-                        if (typeof data.tag_name !== "string") {
-                            resolve(null)
-                            return
-                        }
-                        // Build the URL from the tag instead of trusting the
-                        // response's html_url: a MITM could otherwise point
-                        // the update banner at an arbitrary (phishing) page.
-                        resolve({
-                            tag: data.tag_name,
-                            url: `https://github.com/${REPO}/releases/tag/${encodeURIComponent(
-                                data.tag_name
-                            )}`,
-                        })
-                    } catch {
-                        resolve(null)
-                    }
-                })
-            }
-        )
-        req.on("error", () => resolve(null))
-        // Don't let a hung request block startup forever.
-        req.setTimeout(10000, () => {
-            req.destroy()
-            resolve(null)
+            // Don't let a hung request block startup forever.
+            signal: AbortSignal.timeout(10000),
         })
-        req.end()
-    })
+        // 404 means there's no "latest" release yet (only drafts/prereleases).
+        if (response.status !== 200) return null
+        const data = await response.json()
+        if (typeof data.tag_name !== "string") return null
+        // Build the URL from the tag instead of trusting the response's
+        // html_url: a MITM could otherwise point the update banner at an
+        // arbitrary (phishing) page.
+        return {
+            tag: data.tag_name,
+            url: `https://github.com/${REPO}/releases/tag/${encodeURIComponent(data.tag_name)}`,
+        }
+    } catch {
+        return null
+    }
 }
 
 /**
@@ -128,7 +87,7 @@ function fetchLatestRelease(): Promise<{ tag: string; url: string } | null> {
  * result, or { hasUpdate: false } on any error so the UI stays silent.
  */
 export async function checkForUpdate(): Promise<UpdateStatus> {
-    const currentVersion = getAppVersion()
+    const currentVersion = packageInfo.version
     const now = Date.now()
     const lastChecked = store.get(LAST_CHECK_KEY, 0) as number
 

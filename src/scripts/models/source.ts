@@ -9,6 +9,7 @@ import {
     parseRSS,
     MyParserItem,
     urlTest,
+    mapWithConcurrency,
 } from "../utils"
 import {
     RSSItem,
@@ -90,54 +91,80 @@ export class RSSSource {
 
     static async checkItems(source: RSSSource, items: MyParserItem[]): Promise<RSSItem[]> {
         if (items.length === 0) return []
-        // One batched query replaces the old per-item lookup, which issued
-        // one dedup query per fetched item (a 30-item feed = 30 queries per
-        // cycle). Lovefield DATE columns come back as Date objects, so key
-        // on the millisecond timestamp on both sides.
-        const existing = (await db.itemsDB
-            .select(db.items.guid, db.items.title, db.items.date)
-            .from(db.items)
-            .where(db.items.source.eq(source.sid))
-            .exec()) as { guid: string | null; title: string; date: Date }[]
-        // Two identity spaces: a stored guid matches a fetched guid outright,
-        // and every stored row also keeps its title+date identity so that
-        // feeds with unstable guids (re-minted each fetch) still dedupe.
-        const knownGuids = new Set<string>()
-        const legacyKeys = new Set<string>()
-        for (const row of existing) {
-            if (row.guid) knownGuids.add(row.guid)
-            legacyKeys.add(`${row.title}|${new Date(row.date).getTime()}`)
+        const candidates = items.map(input => ({ input, item: new RSSItem(input, source) }))
+        const guids = [...new Set(candidates.map(({ item }) => item.guid).filter(Boolean))]
+        const guidQueries: Promise<object[]>[] = []
+        const batchSize = 500
+        for (let offset = 0; offset < guids.length; offset += batchSize) {
+            guidQueries.push(
+                db.itemsDB
+                    .select(db.items.guid)
+                    .from(db.items)
+                    .where(
+                        lf.op.and(
+                            db.items.source.eq(source.sid),
+                            db.items.guid.in(guids.slice(offset, offset + batchSize))
+                        )
+                    )
+                    .exec()
+            )
+        }
+        const guidRows = (await Promise.all(guidQueries)).flat() as { guid: string }[]
+        const knownGuids = new Set(guidRows.map(row => row.guid))
+
+        const dates = new Set<number>()
+        for (const { item } of candidates) {
+            if (!knownGuids.has(item.guid)) dates.add(item.date.getTime())
+        }
+        // Check title and date only for missing or changed GUIDs. Bound each
+        // range so one old item in a feed cannot bring its entire history in.
+        const maxRangeMs = 2 * 24 * 60 * 60 * 1000
+        const ranges: [number, number][] = []
+        for (const date of [...dates].sort((a, b) => a - b)) {
+            const range = ranges[ranges.length - 1]
+            if (!range || date - range[0] > maxRangeMs) ranges.push([date, date])
+            else range[1] = date
+        }
+        const datedRows = (
+            await Promise.all(
+                ranges.map(([start, end]) =>
+                    db.itemsDB
+                        .select(db.items.title, db.items.date)
+                        .from(db.items)
+                        .where(
+                            lf.op.and(
+                                db.items.source.eq(source.sid),
+                                db.items.date.between(new Date(start), new Date(end))
+                            )
+                        )
+                        .exec()
+                )
+            )
+        ).flat() as { title: string; date: Date }[]
+        const titleDates = new Set<string>()
+        for (const row of datedRows) {
+            const date = row.date.getTime()
+            if (dates.has(date)) titleDates.add(`${row.title}|${date}`)
         }
         const result = new Array<RSSItem>()
-        for (const item of items) {
-            const i = new RSSItem(item, source)
-            const legacyKey = `${i.title}|${i.date.getTime()}`
-            const duplicate = i.guid
-                ? knownGuids.has(i.guid) || legacyKeys.has(legacyKey)
-                : legacyKeys.has(legacyKey)
-            // The sets also dedup repeated entries inside one fetch window.
-            if (duplicate) continue
-            if (i.guid) knownGuids.add(i.guid)
-            else legacyKeys.add(legacyKey)
-            RSSItem.parseContent(i, item, source)
-            if (source.rules) SourceRule.applyAll(source.rules, i)
-            result.push(i)
+        for (const { input, item } of candidates) {
+            const titleDate = `${item.title}|${item.date.getTime()}`
+            if ((item.guid && knownGuids.has(item.guid)) || titleDates.has(titleDate)) continue
+            if (item.guid) knownGuids.add(item.guid)
+            else titleDates.add(titleDate)
+            RSSItem.parseContent(item, input, source)
+            if (source.rules) SourceRule.applyAll(source.rules, item)
+            result.push(item)
         }
         return result
     }
 
     static async fetchItems(source: RSSSource) {
-        const feed = await parseRSS(source.url)
-        // Backfill the feed-level image for sources that predate the image
-        // column (e.g. upgraded installs) so audio items can use the podcast
-        // logo as a cover fallback on subsequent fetches.
-        if (!source.image) {
-            const feedItunes = (feed as { itunes?: { image?: string } }).itunes
-            if (feedItunes?.image && /^https?:\/\//i.test(feedItunes.image)) {
-                source.image = feedItunes.image
-            }
-        }
-        return await this.checkItems(source, feed.items)
+        const fetched = { ...source }
+        const feed = await this.fetchMetaData(fetched)
+        if (source.image) fetched.image = source.image
+        const items = await this.checkItems(fetched, feed.items)
+        return { items, image: fetched.image }
     }
 }
 
@@ -149,6 +176,7 @@ export const INIT_SOURCES = "INIT_SOURCES"
 export const ADD_SOURCE = "ADD_SOURCE"
 export const UPDATE_SOURCE = "UPDATE_SOURCE"
 export const UPDATE_UNREAD_COUNTS = "UPDATE_UNREAD_COUNTS"
+const RECORD_SOURCE_FETCHES = "RECORD_SOURCE_FETCHES"
 export const DELETE_SOURCE = "DELETE_SOURCE"
 export const HIDE_SOURCE = "HIDE_SOURCE"
 export const UNHIDE_SOURCE = "UNHIDE_SOURCE"
@@ -178,6 +206,14 @@ interface UpdateUnreadCountsAction {
     sources: SourceState
 }
 
+type FetchedSource = Pick<RSSSource, "sid" | "url" | "image">
+
+interface RecordSourceFetchesAction {
+    type: typeof RECORD_SOURCE_FETCHES
+    fetched: FetchedSource[]
+    lastFetched: Date
+}
+
 interface DeleteSourceAction {
     type: typeof DELETE_SOURCE
     source: RSSSource
@@ -194,6 +230,7 @@ export type SourceActionTypes =
     | AddSourceAction
     | UpdateSourceAction
     | UpdateUnreadCountsAction
+    | RecordSourceFetchesAction
     | DeleteSourceAction
     | ToggleSourceHiddenAction
 
@@ -264,9 +301,7 @@ export function initSources(): AppThunk<Promise<void>> {
         }
         // 先把订阅源结构载入到 Redux，让 UI（包括设置页）尽快可用
         dispatch(initSourcesSuccess(state))
-        // 然后在后台修复分组并刷新未读计数，避免首屏被大表聚合卡住
         dispatch(fixBrokenGroups(state))
-        await dispatch(updateUnreadCounts())
     }
 }
 
@@ -394,6 +429,30 @@ export function updateSource(source: RSSSource): AppThunk<Promise<void>> {
     }
 }
 
+export function recordSourceFetches(fetched: FetchedSource[]): AppThunk<Promise<void>> {
+    return async (dispatch, getState) => {
+        const { sources } = getState()
+        const lastFetched = new Date()
+        const updates: lf.query.Update[] = []
+        const written: FetchedSource[] = []
+        for (const { sid, url, image } of fetched) {
+            const current = sources[sid]
+            if (current?.url !== url) continue
+            const query = db.sourcesDB
+                .update(db.sources)
+                .where(lf.op.and(db.sources.sid.eq(sid), db.sources.url.eq(url)))
+                .set(db.sources.lastFetched, lastFetched)
+            const newImage = current.image ? undefined : image
+            if (newImage) query.set(db.sources.image, newImage)
+            updates.push(query)
+            written.push({ sid, url, image: newImage })
+        }
+        if (updates.length === 0) return
+        await db.sourcesDB.createTransaction().exec(updates)
+        dispatch({ type: RECORD_SOURCE_FETCHES, fetched: written, lastFetched })
+    }
+}
+
 /**
  * Point an existing source at a new feed URL. The sid is kept, so the
  * item history, read state, groups and unread counts all survive the
@@ -438,10 +497,10 @@ export function deleteSource(source: RSSSource, batch = false): AppThunk<Promise
     return async (dispatch, getState) => {
         if (!batch) dispatch(saveSettings())
         try {
-            await db.itemsDB.delete().from(db.items).where(db.items.source.eq(source.sid)).exec()
             await db.sourcesDB.delete().from(db.sources).where(db.sources.sid.eq(source.sid)).exec()
             dispatch(deleteSourceDone(source))
             window.settings.saveGroups(getState().groups)
+            await db.itemsDB.delete().from(db.items).where(db.items.source.eq(source.sid)).exec()
         } catch (err) {
             console.error(err)
         } finally {
@@ -473,6 +532,8 @@ export function toggleSourceHidden(source: RSSSource): AppThunk<Promise<void>> {
     }
 }
 
+const MAX_CONCURRENT_FAVICONS = 6
+
 export function updateFavicon(sids?: number[], force = false): AppThunk<Promise<void>> {
     return async (dispatch, getState) => {
         const initSources = getState().sources
@@ -483,8 +544,11 @@ export function updateFavicon(sids?: number[], force = false): AppThunk<Promise<
         } else {
             sids = sids.filter(sid => sid in initSources)
         }
-        const promises = sids.map(async sid => {
-            const url = initSources[sid].url
+        const results = await mapWithConcurrency(sids, MAX_CONCURRENT_FAVICONS, async sid => {
+            const sourceAtStart = getState().sources[sid]
+            if (!sourceAtStart || sourceAtStart.url !== initSources[sid].url) return
+            if (!force && sourceAtStart.iconurl) return
+            const { url } = sourceAtStart
             const favicon = await resolveFavicon(url)
             const source = getState().sources[sid]
             // The probe above treats undefined/null/"" as missing; the write
@@ -498,7 +562,10 @@ export function updateFavicon(sids?: number[], force = false): AppThunk<Promise<
                 await dispatch(updateSource({ ...source, iconurl: favicon }))
             }
         })
-        await Promise.all(promises)
+        for (const result of results) {
+            if (result.status === "rejected")
+                console.warn("Failed to save feed icon:", result.reason)
+        }
     }
 }
 
@@ -565,6 +632,17 @@ export function sourceReducer(
                 ...state,
                 [action.source.sid]: action.source,
             }
+        case RECORD_SOURCE_FETCHES: {
+            let nextState = state
+            for (const { sid, url, image } of action.fetched) {
+                const source = state[sid]
+                if (source?.url !== url) continue
+                if (nextState === state) nextState = { ...state }
+                nextState[sid] = { ...source, lastFetched: action.lastFetched }
+                if (image && !source.image) nextState[sid].image = image
+            }
+            return nextState
+        }
         case DELETE_SOURCE: {
             // Clone first: mutating the previous state would break memoized
             // selectors and in-flight thunks still holding the old reference.
@@ -575,25 +653,20 @@ export function sourceReducer(
         case FETCH_ITEMS: {
             switch (action.status) {
                 case ActionStatus.Success: {
+                    if (action.items.length === 0) return state
                     const updateMap = new Map<number, number>()
                     for (const item of action.items) {
-                        if (!item.hasRead) {
-                            updateMap.set(
-                                item.source,
-                                updateMap.has(item.source) ? updateMap.get(item.source) + 1 : 1
-                            )
+                        if (!item.hasRead && state[item.source]) {
+                            updateMap.set(item.source, (updateMap.get(item.source) || 0) + 1)
                         }
                     }
-                    const nextState = {} as SourceState
-                    for (const [s, source] of Object.entries(state)) {
-                        const sid = parseInt(s)
-                        if (updateMap.has(sid)) {
-                            nextState[sid] = {
-                                ...source,
-                                unreadCount: source.unreadCount + updateMap.get(sid),
-                            } as RSSSource
-                        } else {
-                            nextState[sid] = source
+                    if (updateMap.size === 0) return state
+                    const nextState = { ...state }
+                    for (const [sid, count] of updateMap) {
+                        const source = state[sid]
+                        nextState[sid] = {
+                            ...source,
+                            unreadCount: source.unreadCount + count,
                         }
                     }
                     return nextState

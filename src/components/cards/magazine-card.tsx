@@ -25,11 +25,15 @@ const MagazineCard: React.FunctionComponent<CardProps> = props => {
             className={className(props)}
             {...bindEventsToProps(props)}
             data-iid={props.item._id}
-            data-is-focusable
-        >
+            data-is-focusable>
             {showCover ? (
                 <div className="head">
-                    <img src={props.item.thumb} onError={onThumbError} />
+                    <img
+                        src={props.item.thumb}
+                        loading="lazy"
+                        decoding="async"
+                        onError={onThumbError}
+                    />
                 </div>
             ) : null}
             <div className="data">

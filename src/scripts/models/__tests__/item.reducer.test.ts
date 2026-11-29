@@ -155,6 +155,24 @@ describe("itemReducer", () => {
         expect(next[3]).toBe(state[3])
     })
 
+    it("preserves item identity when a sync or an empty refresh changes nothing", () => {
+        const state = { ...initial, 3: makeItem(3, { serviceRef: "a", starred: true }) }
+        const synced = itemReducer(state, {
+            type: SYNC_LOCAL_ITEMS,
+            unreadIds: new Set(["a"]),
+            starredIds: new Set(["a"]),
+        })
+        expect(synced).toBe(state)
+        expect(
+            itemReducer(state, {
+                type: FETCH_ITEMS,
+                status: ActionStatus.Success,
+                items: [],
+                itemState: state,
+            })
+        ).toBe(state)
+    })
+
     it("drops items not in the keep set on FREE_MEMORY", () => {
         const next = itemReducer(initial, {
             type: FREE_MEMORY,

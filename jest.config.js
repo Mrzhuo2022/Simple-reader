@@ -9,13 +9,6 @@ module.exports = {
     setupFiles: ["<rootDir>/src/test-setup.ts"],
     testMatch: ["**/__tests__/**/*.+(ts|tsx|js)", "**/?(*.)+(spec|test).+(ts|tsx|js)"],
     transform: {
-        "^.+\\.(ts|tsx)$": [
-            "ts-jest",
-            {
-                // Transpile-only: per-file type checking is `pnpm run check`
-                // (tsc --noEmit), which `pnpm run build` already gates on.
-                isolatedModules: true,
-            },
-        ],
+        "^.+\\.(ts|tsx)$": "ts-jest",
     },
 }

@@ -36,9 +36,18 @@ export class WindowManager {
         setUtilsListeners(this)
 
         app.on("second-instance", () => {
-            if (this.mainWindow !== null) {
-                this.mainWindow.focus()
+            // The app is usually launched again while it sits in the tray with
+            // its window hidden. focus() does not reveal a hidden window, and
+            // there is nothing to focus once the window was closed, so the
+            // relaunch used to look like it did nothing.
+            if (!this.hasWindow()) {
+                this.createWindow()
+                return
             }
+            const win = this.mainWindow
+            if (win.isMinimized()) win.restore()
+            if (!win.isVisible()) win.show()
+            win.focus()
         })
 
         app.on("activate", () => {

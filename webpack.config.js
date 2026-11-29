@@ -1,5 +1,4 @@
 const HtmlWebpackPlugin = require("html-webpack-plugin")
-const NodePolyfillPlugin = require("node-polyfill-webpack-plugin")
 
 // esbuild-loader transpiles each file in isolation (no type checking); run
 // `pnpm run check` (tsc --noEmit) for types. Electron 42 ships modern
@@ -74,12 +73,23 @@ module.exports = env => {
             module: {
                 rules: [esbuildRule(/\.ts(x?)$/)],
             },
+            resolve: {
+                fallback: {
+                    events: require.resolve("events/"),
+                    timers: require.resolve("timers-browserify"),
+                    util: require.resolve("util/"),
+                    // The renderer fetches feeds itself and only uses rss-parser.parseString.
+                    http: false,
+                    https: false,
+                    url: false,
+                    stream: false,
+                },
+            },
             output: {
                 path: __dirname + "/dist",
                 filename: "index.js",
             },
             plugins: [
-                new NodePolyfillPlugin(),
                 new HtmlWebpackPlugin({
                     template: "./src/index.html",
                 }),

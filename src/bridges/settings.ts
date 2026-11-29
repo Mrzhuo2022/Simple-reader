@@ -203,8 +203,8 @@ const settingsBridge = {
         return (await ipcRenderer.invoke("get-all-settings")) as Record<string, unknown>
     },
 
-    setAll: (configs: Record<string, unknown>): void => {
-        ipcRenderer.invoke("import-all-settings", configs)
+    setAll: async (configs: Record<string, unknown>): Promise<void> => {
+        await ipcRenderer.invoke("import-all-settings", configs)
     },
 }
 

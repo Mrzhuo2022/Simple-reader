@@ -2,7 +2,7 @@ import * as React from "react"
 import intl from "react-intl-universal"
 import { connect } from "react-redux"
 import { RootState } from "../../scripts/reducer"
-import { SearchBox, ISearchBox, Async } from "@fluentui/react"
+import { SearchBox, ISearchBox } from "@fluentui/react"
 import { AppDispatch, validateRegex } from "../../scripts/utils"
 import { performSearch } from "../../scripts/models/page"
 
@@ -17,29 +17,38 @@ type SearchState = {
 }
 
 class ArticleSearch extends React.Component<SearchProps, SearchState> {
-    debouncedSearch: (query: string) => void
+    private searchTimer: ReturnType<typeof setTimeout>
     inputRef: React.RefObject<ISearchBox>
 
     constructor(props: SearchProps) {
         super(props)
-        this.debouncedSearch = new Async().debounce((query: string) => {
-            const regex = validateRegex(query)
-            if (regex !== null) props.dispatch(performSearch(query))
-        }, 750)
         this.inputRef = React.createRef<ISearchBox>()
         this.state = { query: props.initQuery }
     }
 
-    onSearchChange = (_, newValue: string) => {
-        this.debouncedSearch(newValue)
-        this.setState({ query: newValue })
+    private submitSearch = (query: string) => {
+        clearTimeout(this.searchTimer)
+        if (validateRegex(query)) this.props.dispatch(performSearch(query))
+    }
+
+    onSearchChange = (_, query: string) => {
+        this.setState({ query })
+        clearTimeout(this.searchTimer)
+        if (query === "") this.submitSearch(query)
+        else this.searchTimer = setTimeout(() => this.submitSearch(query), 250)
     }
 
     componentDidUpdate(prevProps: SearchProps) {
         if (this.props.searchOn && !prevProps.searchOn) {
             this.setState({ query: this.props.initQuery })
-            this.inputRef.current.focus()
+            this.inputRef.current?.focus()
+        } else if (!this.props.searchOn && prevProps.searchOn) {
+            clearTimeout(this.searchTimer)
         }
+    }
+
+    componentWillUnmount() {
+        clearTimeout(this.searchTimer)
     }
 
     render() {
@@ -51,6 +60,7 @@ class ArticleSearch extends React.Component<SearchProps, SearchState> {
                     placeholder={intl.get("search")}
                     value={this.state.query}
                     onChange={this.onSearchChange}
+                    onSearch={this.submitSearch}
                 />
             )
         )

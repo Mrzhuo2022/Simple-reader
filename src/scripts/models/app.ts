@@ -8,6 +8,7 @@ import {
     initSources,
     SourceOpenTarget,
     updateFavicon,
+    updateUnreadCounts,
 } from "./source"
 import { RSSItem, ItemActionTypes, FETCH_ITEMS, fetchItems } from "./item"
 import { ActionStatus, AppThunk, getWindowBreakpoint, initTouchBarWithTexts } from "../utils"
@@ -29,11 +30,14 @@ import { SYNC_SERVICE, ServiceActionTypes } from "./service"
 // of the app (every fetch / sync / notification appends). Keep the most
 // recent entries; older ones are dropped from state (they were ephemeral
 // status messages, not persistent records).
-const MAX_LOGS = 200
+export const MAX_LOGS = 200
 
 /** Append a log and trim to MAX_LOGS, returning a new logs array. */
 function appendLog(logs: AppLog[], entry: AppLog): AppLog[] {
-    const next = logs.length >= MAX_LOGS ? logs.slice(logs.length - MAX_LOGS + 1) : logs
+    // Always a new array. Pushing into the previous state's array is a state
+    // mutation: Redux's dev-mode check throws on every log, and anything
+    // memoized on the array never sees a change.
+    const next = logs.length >= MAX_LOGS ? logs.slice(logs.length - MAX_LOGS + 1) : [...logs]
     next.push(entry)
     return next
 }
@@ -318,7 +322,6 @@ export function exitSettings(): AppThunk<Promise<void>> {
                 dispatch(selectAllArticles(true))
                 await dispatch(initFeeds(true))
                 dispatch(toggleSettings(false))
-                freeMemory()
             } else {
                 dispatch(toggleSettings(false))
             }
@@ -326,16 +329,19 @@ export function exitSettings(): AppThunk<Promise<void>> {
     }
 }
 
-function freeMemory(): AppThunk {
+export function pruneItemCache(): AppThunk {
     return (dispatch, getState) => {
+        const { feeds, page, app } = getState()
         const iids = new Set<number>()
-        for (const feed of Object.values(getState().feeds)) {
+        for (const feed of Object.values(feeds)) {
             if (feed.loaded) feed.iids.forEach(iids.add, iids)
         }
-        dispatch({
-            type: FREE_MEMORY,
-            iids: iids,
-        })
+        if (page.itemId != null) iids.add(page.itemId)
+        if (app.contextMenu.type === ContextMenuType.Item) {
+            const [item] = app.contextMenu.target as [RSSItem, string]
+            iids.add(item._id)
+        }
+        dispatch({ type: FREE_MEMORY, iids })
     }
 }
 
@@ -362,26 +368,30 @@ export function setupAutoFetch(): AppThunk {
 
 export function pushNotification(item: RSSItem): AppThunk {
     return (dispatch, getState) => {
-        const sourceName = getState().sources[item.source].name
+        const { _id, title, source: sid, link, thumb } = item
+        const source = getState().sources[sid]
+        if (!source) return
         if (!window.utils.isFocused()) {
-            const options: NotificationOptions = { body: sourceName }
-            if (item.thumb) options.icon = item.thumb
-            const notification = new Notification(item.title, options)
+            const options: NotificationOptions = { body: source.name }
+            if (thumb) options.icon = thumb
+            const notification = new Notification(title, options)
             notification.onclick = () => {
                 const state = getState()
-                if (state.sources[item.source].openTarget === SourceOpenTarget.External) {
-                    window.utils.openExternal(item.link)
+                const currentSource = state.sources[sid]
+                if (!currentSource) return
+                if (currentSource.openTarget === SourceOpenTarget.External) {
+                    window.utils.openExternal(link)
                 } else if (!state.app.settings.display) {
                     window.utils.focus()
-                    dispatch(showItemFromId(item._id))
+                    dispatch(showItemFromId(_id))
                 }
             }
         }
         dispatch({
             type: PUSH_NOTIFICATION,
-            iid: item._id,
-            title: item.title,
-            source: sourceName,
+            iid: _id,
+            title,
+            source: source.name,
         })
     }
 }
@@ -423,9 +433,12 @@ export function initApp(): AppThunk {
                 if (window.utils.platform === "darwin") initTouchBarWithTexts()
                 await dispatch(initSources())
             })
-            .then(() => dispatch(initFeeds()))
             .then(async () => {
                 dispatch(selectAllArticles())
+                await dispatch(initFeeds())
+                await dispatch(updateUnreadCounts()).catch(error =>
+                    console.warn("Failed to load unread counts:", error)
+                )
                 await dispatch(fetchItems())
             })
             .then(() => {

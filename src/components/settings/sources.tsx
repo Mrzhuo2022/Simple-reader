@@ -38,7 +38,7 @@ type SourcesTabProps = {
     sids: number[]
     groups: SourceGroup[]
     acknowledgeSIDs: () => void
-    addSource: (url: string, name?: string, options?: AddSourceOptions) => void
+    addSource: (url: string, name?: string, options?: AddSourceOptions) => Promise<number>
     updateSourceName: (source: RSSSource, name: string) => void
     updateSourceIcon: (source: RSSSource, iconUrl: string) => Promise<void>
     updateSourceUrl: (source: RSSSource, url: string) => Promise<void>
@@ -366,7 +366,7 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
         }
     }
 
-    addSource = (event: React.FormEvent) => {
+    addSource = async (event: React.FormEvent) => {
         event.preventDefault()
         const trimmed = this.state.newUrl.trim()
         if (!urlTest(trimmed)) return
@@ -411,11 +411,19 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
             }
         }
         const name = this.state.newSourceAddName.trim()
-        this.props.addSource(
-            trimmed,
-            name.length > 0 ? name : undefined,
-            Object.keys(options).length > 0 ? options : undefined
-        )
+        // Wait for the source to really exist before clearing the form and
+        // reporting success. The thunk reports a failure itself (error box);
+        // the form then keeps what was typed, so it can be corrected and
+        // submitted again.
+        try {
+            await this.props.addSource(
+                trimmed,
+                name.length > 0 ? name : undefined,
+                Object.keys(options).length > 0 ? options : undefined
+            )
+        } catch {
+            return
+        }
         this.setState({
             newUrl: "",
             newSourceAddName: "",

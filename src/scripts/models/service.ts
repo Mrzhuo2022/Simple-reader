@@ -3,7 +3,7 @@ import lf from "lovefield"
 import { SyncService, ServiceConfigs } from "../../schema-types"
 import { AppThunk, ActionStatus } from "../utils"
 import { RSSItem, insertItems, fetchItemsSuccess } from "./item"
-import { saveSettings, pushNotification } from "./app"
+import { saveSettings, pushNotification, pruneItemCache } from "./app"
 import {
     deleteSource,
     updateUnreadCounts,
@@ -27,11 +27,11 @@ export interface ServiceHooks {
     updateSources?: () => AppThunk<Promise<[RSSSource[], Map<string, string>]>>
     fetchItems?: () => AppThunk<Promise<[RSSItem[], ServiceConfigs]>>
     syncItems?: () => AppThunk<Promise<[Set<string>, Set<string>]>>
-    markRead?: (item: RSSItem) => AppThunk
-    markUnread?: (item: RSSItem) => AppThunk
+    markRead?: (item: RSSItem) => AppThunk<Promise<void>>
+    markUnread?: (item: RSSItem) => AppThunk<Promise<void>>
     markAllRead?: (sids?: number[], date?: Date, before?: boolean) => AppThunk<Promise<void>>
-    star?: (item: RSSItem) => AppThunk
-    unstar?: (item: RSSItem) => AppThunk
+    star?: (item: RSSItem) => AppThunk<Promise<void>>
+    unstar?: (item: RSSItem) => AppThunk<Promise<void>>
 }
 
 export function getServiceHooksFromType(type: SyncService): ServiceHooks {
@@ -176,8 +176,6 @@ function updateSources(hook: ServiceHooks["updateSources"]): AppThunk<Promise<vo
 function syncItems(hook: ServiceHooks["syncItems"]): AppThunk<Promise<void>> {
     return async dispatch => {
         const [unreadRefs, starredRefs] = await dispatch(hook())
-        const unreadCopy = new Set(unreadRefs)
-        const starredCopy = new Set(starredRefs)
         const rows = await db.itemsDB
             .select(db.items.serviceRef, db.items.hasRead, db.items.starred)
             .from(db.items)
@@ -188,47 +186,43 @@ function syncItems(hook: ServiceHooks["syncItems"]): AppThunk<Promise<void>> {
                 )
             )
             .exec()
-        const updates = new Array<lf.query.Update>()
+        const markRead = new Set<string>()
+        const unstar = new Set<string>()
         for (const row of rows) {
-            const serviceRef = row["serviceRef"]
-            if (row["hasRead"] === false && !unreadRefs.delete(serviceRef)) {
+            const ref = row["serviceRef"] as string
+            if (row["hasRead"] === false && !unreadRefs.has(ref)) markRead.add(ref)
+            if (row["starred"] === true && !starredRefs.has(ref)) unstar.add(ref)
+        }
+
+        const updates: lf.query.Update[] = []
+        const addUpdates = (column: lf.schema.Column, value: boolean, refs: Set<string>) => {
+            const batchSize = 500
+            const ids = [...refs]
+            for (let offset = 0; offset < ids.length; offset += batchSize) {
                 updates.push(
                     db.itemsDB
                         .update(db.items)
-                        .set(db.items.hasRead, true)
-                        .where(db.items.serviceRef.eq(serviceRef))
-                )
-            }
-            if (row["starred"] === true && !starredRefs.delete(serviceRef)) {
-                updates.push(
-                    db.itemsDB
-                        .update(db.items)
-                        .set(db.items.starred, false)
-                        .where(db.items.serviceRef.eq(serviceRef))
+                        .set(column, value)
+                        .where(
+                            lf.op.and(
+                                db.items.serviceRef.in(ids.slice(offset, offset + batchSize)),
+                                column.eq(!value)
+                            )
+                        )
                 )
             }
         }
-        for (const unread of unreadRefs) {
-            updates.push(
-                db.itemsDB
-                    .update(db.items)
-                    .set(db.items.hasRead, false)
-                    .where(db.items.serviceRef.eq(unread))
-            )
-        }
-        for (const starred of starredRefs) {
-            updates.push(
-                db.itemsDB
-                    .update(db.items)
-                    .set(db.items.starred, true)
-                    .where(db.items.serviceRef.eq(starred))
-            )
-        }
+        addUpdates(db.items.hasRead, true, markRead)
+        addUpdates(db.items.hasRead, false, unreadRefs)
+        addUpdates(db.items.starred, false, unstar)
+        addUpdates(db.items.starred, true, starredRefs)
+
         if (updates.length > 0) {
-            await db.itemsDB.createTransaction().exec(updates)
-            await dispatch(updateUnreadCounts())
-            dispatch(syncLocalItems(unreadCopy, starredCopy))
+            const transaction = db.itemsDB.createTransaction()
+            await transaction.exec(updates)
+            if (transaction.stats().updatedRowCount() > 0) await dispatch(updateUnreadCounts())
         }
+        dispatch(syncLocalItems(unreadRefs, starredRefs))
     }
 }
 
@@ -247,6 +241,7 @@ function fetchItems(
                 }
                 if (inserted.length > 0) window.utils.requestAttention()
             }
+            dispatch(pruneItemCache())
             dispatch(saveServiceConfigs(configs))
         }
     }
@@ -257,8 +252,7 @@ export function importGroups(): AppThunk<Promise<void>> {
         const configs = getState().service
         if (configs.type !== SyncService.None) {
             dispatch(saveSettings())
-            configs.importGroups = true
-            dispatch(saveServiceConfigs(configs))
+            dispatch(saveServiceConfigs({ ...configs, importGroups: true }))
             await dispatch(syncWithService())
         }
     }

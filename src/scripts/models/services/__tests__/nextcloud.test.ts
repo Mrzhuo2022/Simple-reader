@@ -1,4 +1,16 @@
-jest.mock("../../../db", () => ({}))
+// The keys exist up front so a test can fill them in: markAllRead reads the
+// local db for the unread items of a date range. lovefield is only used there
+// to combine column predicates.
+jest.mock("../../../db", () => ({ __esModule: true, items: {}, itemsDB: {} }))
+jest.mock("lovefield", () => ({
+    __esModule: true,
+    default: {
+        op: {
+            and: (...args: unknown[]) => ({ op: "and", args }),
+            or: (...args: unknown[]) => ({ op: "or", args }),
+        },
+    },
+}))
 
 import { nextcloudServiceHooks, NextcloudConfigs } from "../nextcloud"
 import { SyncService } from "../../../../schema-types"
@@ -179,9 +191,42 @@ describe("nextcloudServiceHooks.fetchItems", () => {
         const [items] = await runThunk(nextcloudServiceHooks.fetchItems() as never, state)
         expect(items).toEqual([])
     })
+
+    it("skips entries whose feed has no local source instead of failing", async () => {
+        const state = { service: makeConfigs(), sources: {} }
+        mockJsonOnce({ items: [makeItem()] })
+        const [items] = await runThunk(nextcloudServiceHooks.fetchItems() as never, state)
+        expect(items).toEqual([])
+    })
 })
 
 describe("nextcloud mark actions", () => {
+    const endpoint = "https://cloud.example.com/index.php/apps/news/api/v1-3/items"
+
+    /** Make the local db report the given unread service items for source 1. */
+    function stubUnreadServiceItems(refs: string[]) {
+        const db = jest.requireMock("../../../db") as { items: unknown; itemsDB: unknown }
+        const column = (name: string) => {
+            const col: Record<string, unknown> = {}
+            for (const op of ["eq", "in", "lte", "gte"]) {
+                col[op] = (val: unknown) => ({ col: name, op, val })
+            }
+            col.isNotNull = () => ({ col: name, op: "isNotNull" })
+            return col
+        }
+        db.items = new Proxy({}, { get: (_target, prop) => column(String(prop)) })
+        db.itemsDB = {
+            select: () => {
+                const query = {
+                    from: () => query,
+                    where: () => query,
+                    exec: async () => refs.map(serviceRef => ({ serviceRef })),
+                }
+                return query
+            },
+        }
+    }
+
     it("markRead POSTs to /items/read/multiple", async () => {
         const state = { service: makeConfigs() }
         mockJsonOnce({})
@@ -195,6 +240,33 @@ describe("nextcloud mark actions", () => {
         )
         expect(init.method).toBe("POST")
         expect(JSON.parse(init.body)).toEqual({ itemIds: [9] })
+    })
+
+    it("markUnread POSTs to /items/unread/multiple", async () => {
+        const state = { service: makeConfigs() }
+        mockJsonOnce({})
+        await runThunk(
+            (nextcloudServiceHooks.markUnread as CallableFunction)({ serviceRef: "9" }),
+            state
+        )
+        expect(String(mockFetch.mock.calls[0][0])).toBe(endpoint + "/unread/multiple")
+    })
+
+    it("markAllRead for a date range marks the items read, not unread", async () => {
+        stubUnreadServiceItems(["9", "10"])
+        mockJsonOnce({})
+        const state = { service: makeConfigs() }
+        await runThunk(
+            nextcloudServiceHooks.markAllRead([1], new Date(1700000500000), true) as never,
+            state
+        )
+        // It used to post to /items/unread/multiple — the call markUnread
+        // makes — so the server never marked anything read and the next sync
+        // flipped the items back to unread.
+        const [url, init] = mockFetch.mock.calls[0]
+        expect(String(url)).toBe(endpoint + "/read/multiple")
+        expect(init.method).toBe("POST")
+        expect(JSON.parse(init.body).itemIds.sort((a: number, b: number) => a - b)).toEqual([9, 10])
     })
 
     it("star POSTs to /items/star/multiple", async () => {

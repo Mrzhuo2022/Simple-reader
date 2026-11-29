@@ -267,6 +267,7 @@
         "calculatingSize": "Calculating size...",
         "itemSize": "Around {size} of local storage is occupied by articles",
         "confirmImport": "Do you really want to import data from the backup file? All current data will be wiped.",
+        "invalidBackup": "The selected file is not a valid backup. Nothing was changed.",
         "data": "Application Data",
         "backup": "Backup",
         "restore": "Restore",

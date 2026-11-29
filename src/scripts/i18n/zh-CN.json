@@ -267,6 +267,7 @@
         "calculatingSize": "正在计算占用空间…",
         "itemSize": "本地文章约占用{size}空间",
         "confirmImport": "确认要从备份文件导入数据吗？这将清除所有应用数据。",
+        "invalidBackup": "所选文件不是有效的备份，数据没有任何改动。",
         "data": "应用数据",
         "backup": "备份",
         "restore": "还原",

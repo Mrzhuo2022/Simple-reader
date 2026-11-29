@@ -18,6 +18,7 @@ import {
 import DangerButton from "../utils/danger-button"
 
 type AppTabProps = {
+    backupDisabled: boolean
     setLanguage: (option: string) => void
     setFetchInterval: (interval: number) => void
     deleteArticles: (days: number) => Promise<void>
@@ -321,10 +322,18 @@ class AppTab extends React.Component<AppTabProps, AppTabState> {
             <Label>{intl.get("app.data")}</Label>
             <Stack horizontal>
                 <Stack.Item>
-                    <PrimaryButton onClick={exportAll} text={intl.get("app.backup")} />
+                    <PrimaryButton
+                        disabled={this.props.backupDisabled}
+                        onClick={exportAll}
+                        text={intl.get("app.backup")}
+                    />
                 </Stack.Item>
                 <Stack.Item>
-                    <DefaultButton onClick={this.props.importAll} text={intl.get("app.restore")} />
+                    <DefaultButton
+                        disabled={this.props.backupDisabled}
+                        onClick={this.props.importAll}
+                        text={intl.get("app.restore")}
+                    />
                 </Stack.Item>
             </Stack>
         </div>

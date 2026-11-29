@@ -126,7 +126,7 @@ export const feedbinServiceHooks: ServiceHooks = {
 
     fetchItems: () => async (_, getState) => {
         const state = getState()
-        const configs = state.service as FeedbinConfigs
+        const configs = { ...(state.service as FeedbinConfigs) }
         const items = []
         configs.lastId = configs.lastId || 0
         let page = 1
@@ -171,6 +171,10 @@ export const feedbinServiceHooks: ServiceHooks = {
             items.forEach(i => {
                 if (i.content === null) return
                 const source = fidMap.get(String(i.feed_id))
+                // The feed is not among the local sources (added on the server
+                // mid-sync, or its insert failed); one entry must not fail the
+                // whole fetch.
+                if (source === undefined) return
                 const dom = domParser.parseFromString(i.content, "text/html")
                 const item = {
                     source: source.sid,

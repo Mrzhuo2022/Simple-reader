@@ -11,6 +11,7 @@ import {
     summarizeArticle,
     translateText,
     translateTextByParagraph,
+    isFailedTranslation,
 } from "../scripts/models/services/aiClient"
 import type { AiConfig } from "../scripts/models/services/aiClient"
 import { getEffectiveItem as buildEffectiveItem } from "./utils/effective-item"
@@ -52,7 +53,7 @@ interface WebViewExecutor {
 export class ArticleAIHandler {
     private summaryAbort?: AbortController
     private translationAbort?: AbortController
-    private lastActionItemId?: string
+    private disposed = false
     // Tracks the in-flight cache load so that auto-run can wait for it
     // instead of firing a duplicate translate/summary on a cached article.
     private cacheLoadPromise: Promise<void> = Promise.resolve()
@@ -85,7 +86,7 @@ export class ArticleAIHandler {
 
         try {
             const cache = await window.settings.getAICache(expectedId)
-            if (expectedId !== String(this.getItem()._id)) return
+            if (this.disposed || expectedId !== String(this.getItem()._id)) return
 
             if (cache) {
                 const updates: Partial<ArticleAIState> = {}
@@ -97,22 +98,18 @@ export class ArticleAIHandler {
 
                 if (cache.translation) {
                     try {
-                        const translationData: TranslationItem[] = JSON.parse(cache.translation)
-                        const hasFailure = translationData.some(
-                            t =>
-                                t.translated &&
-                                (t.translated.includes("[翻译失败") ||
-                                    t.translated.includes("Translation failed"))
-                        )
-
-                        if (hasFailure) {
-                            console.warn(
-                                "[ArticleAI] Cached translation contains failure markers, discarding cache."
-                            )
-                        } else {
-                            const titleTranslation = cache.titleTranslation || ""
-                            updates.aiTranslation = translationData
-                            updates.titleTranslation = titleTranslation
+                        const translationData: unknown = JSON.parse(cache.translation)
+                        const translations = Array.isArray(translationData)
+                            ? (translationData.filter(
+                                  t =>
+                                      typeof t?.original === "string" &&
+                                      typeof t?.translated === "string" &&
+                                      t.translated.trim()
+                              ) as TranslationItem[])
+                            : []
+                        if (translations.some(t => !isFailedTranslation(t.translated))) {
+                            updates.aiTranslation = translations
+                            updates.titleTranslation = cache.titleTranslation || ""
                             updates.showTranslation = true
                         }
                     } catch (e) {
@@ -143,9 +140,7 @@ export class ArticleAIHandler {
             /* cache failure is non-fatal for auto-run decision */
         })
 
-        const item = this.getItem()
-        const currentId = String(item._id)
-        this.lastActionItemId = currentId
+        if (this.disposed) return
 
         const state = this.getState()
         const hasSummary = opts?.hasSummary ?? !!state.aiSummary
@@ -156,12 +151,14 @@ export class ArticleAIHandler {
         const shouldTranslate = effectiveItem.autoTranslate ?? aiConfigs.autoTranslateImmersive
 
         if (shouldSummarize && !hasSummary && !state.aiSummaryLoading) {
-            this.generateSummary().catch(err => {
+            // Automatic runs never alert: a modal would block the whole
+            // renderer for something the user did not ask for.
+            this.generateSummary(undefined, { silent: true }).catch(err => {
                 console.warn("[AI] Auto-summary failed:", err?.message || err)
             })
         }
         if (shouldTranslate && !hasTranslation && !state.translationLoading) {
-            this.translateArticle().catch(err => {
+            this.translateArticle(undefined, { silent: true }).catch(err => {
                 console.warn("[AI] Auto-translation failed:", err?.message || err)
             })
         }
@@ -187,11 +184,17 @@ export class ArticleAIHandler {
 
     /**
      * Generate AI summary for the article
+     * @param opts.force regenerate even if a summary exists
+     * @param opts.silent an automatic run: failures are logged, not alerted
      */
-    async generateSummary(fullContent?: string, opts?: { force?: boolean }): Promise<void> {
+    async generateSummary(
+        fullContent?: string,
+        opts?: { force?: boolean; silent?: boolean }
+    ): Promise<void> {
+        if (this.disposed) return
         const aiConfigs = window.settings.getAIConfigs() as ExtendedAiConfig
         if (!aiConfigs.enabled || !aiConfigs.apiKey) {
-            alert(intl.get("ai.notEnabled"))
+            if (!opts?.silent) alert(intl.get("ai.notEnabled"))
             return
         }
 
@@ -209,16 +212,27 @@ export class ArticleAIHandler {
         this.summaryAbort = controller
         const item = this.getItem()
         const itemId = String(item._id)
+        // Another article was opened, or a newer request superseded this one:
+        // what is left of this run must not change state or interrupt the user.
+        const isStale = () =>
+            controller.signal.aborted ||
+            itemId !== String(this.getItem()._id) ||
+            this.summaryAbort !== controller
 
         this.updateState({ aiSummaryLoading: true, aiSummary: "", showSummary: true })
 
         try {
             const fullTextResult = await this.getFullTextForSummary(fullContent)
+            if (isStale()) return
             if (!fullTextResult.success) {
                 this.updateState({ aiSummaryLoading: false, showSummary: false })
                 const failureResult = fullTextResult as {
                     success: false
                     reason: "no-content" | "too-short"
+                }
+                if (opts?.silent) {
+                    console.warn("[AI] Auto-summary skipped:", failureResult.reason)
+                    return
                 }
                 if (failureResult.reason === "no-content") {
                     alert(
@@ -261,7 +275,7 @@ export class ArticleAIHandler {
                 summaryLang
             )
 
-            if (itemId === String(this.getItem()._id) && this.summaryAbort === controller) {
+            if (!isStale()) {
                 this.updateState({ aiSummary: summary, aiSummaryLoading: false, showSummary: true })
                 await this.ensureSummaryInjected(summary)
 
@@ -273,13 +287,15 @@ export class ArticleAIHandler {
             }
         } catch (error) {
             const err = error as Error & { name?: string }
-            if (err.name === "AbortError") {
+            if (err.name === "AbortError" || isStale()) {
                 return
             }
-            alert(`${intl.get("ai.failed")}: ${(err as Error)?.message || String(error)}`)
-            if (itemId === String(this.getItem()._id) && this.summaryAbort === controller) {
-                this.updateState({ aiSummaryLoading: false, showSummary: false })
+            if (opts?.silent) {
+                console.warn("[AI] Auto-summary failed:", err?.message || String(error))
+            } else {
+                alert(`${intl.get("ai.failed")}: ${err?.message || String(error)}`)
             }
+            this.updateState({ aiSummaryLoading: false, showSummary: false })
         }
     }
 
@@ -304,31 +320,52 @@ export class ArticleAIHandler {
 
     /**
      * Translate the article content
+     * @param opts.silent an automatic run: failures are logged, not alerted
+     * @param opts.retryFailed only re-request the paragraphs that failed; the
+     *   others are carried over from the previous run
      */
-    async translateArticle(fullContent?: string): Promise<void> {
+    async translateArticle(
+        fullContent?: string,
+        opts?: { silent?: boolean; retryFailed?: boolean }
+    ): Promise<void> {
+        if (this.disposed) return
         const aiConfigs = window.settings.getAIConfigs() as ExtendedAiConfig
         if (!aiConfigs.enabled || !aiConfigs.apiKey) {
-            alert(intl.get("ai.notEnabled"))
+            if (!opts?.silent) alert(intl.get("ai.notEnabled"))
             return
         }
 
+        this.stopRetryWatcher()
         if (this.translationAbort) this.translationAbort.abort()
         const controller = new AbortController()
         this.translationAbort = controller
         const item = this.getItem()
         const itemId = String(item._id)
+        // On a retry the usable translations of the previous run stay in
+        // state; a normal run starts from scratch.
+        const previous = opts?.retryFailed ? this.getState().aiTranslation : []
+        const previousTitle = opts?.retryFailed ? this.getState().titleTranslation : ""
 
         const newRunId = Date.now()
         this.updateState({
             translationLoading: true,
             showTranslation: true,
-            aiTranslation: [],
+            aiTranslation: previous,
+            titleTranslation: previousTitle,
             translationRunId: newRunId,
         })
+        // Another translation superseded this one, or the user moved to
+        // another article: the rest of this run must not touch state.
+        const isCurrent = () =>
+            !controller.signal.aborted &&
+            itemId === String(this.getItem()._id) &&
+            this.translationAbort === controller
 
         try {
             await this.waitForArticleReady()
+            if (!isCurrent()) return
             await this.webviewExecutor.executeScript(ArticleScripts.getCleanupTranslationsScript())
+            if (!isCurrent()) return
             await this.webviewExecutor.executeScript(
                 ArticleScripts.getTranslationSpinnerScript(true)
             )
@@ -338,6 +375,7 @@ export class ArticleAIHandler {
                 aiConfigs,
                 textsToTranslate
             )
+            if (!isCurrent()) return
 
             if (!shouldTranslate) {
                 this.updateState({ translationLoading: false })
@@ -347,20 +385,48 @@ export class ArticleAIHandler {
                 return
             }
 
+            // A retry re-requests only the paragraphs without a usable
+            // translation. The others are carried over: they keep their slot
+            // in the state (aligned with the paragraph indexes of this run)
+            // and are put back into the page, since the cleanup above removed
+            // every translation element.
+            const skip = new Set<number>()
+            if (opts?.retryFailed) {
+                const reusable = new Map<string, string[]>()
+                for (const t of previous) {
+                    if (t && t.translated && !isFailedTranslation(t.translated)) {
+                        reusable.set(t.original, [
+                            ...(reusable.get(t.original) || []),
+                            t.translated,
+                        ])
+                    }
+                }
+                const carried = new Array<{ index: number; translated: string }>()
+                this.updateState({
+                    aiTranslation: textsToTranslate.map((text, index) => {
+                        const translated = reusable.get(text)?.shift()
+                        if (translated === undefined) return { original: text, translated: "" }
+                        skip.add(index)
+                        carried.push({ index, translated })
+                        return { original: text, translated }
+                    }),
+                })
+                this.insertTranslatedParagraphs(carried)
+            }
+
             // Translate title (don't wait)
-            if (item.title?.trim()) {
+            if (previousTitle) {
+                await this.injectTitleTranslation(previousTitle)
+                if (!isCurrent()) return
+            } else if (item.title?.trim()) {
                 this.translateTitle(item.title, targetLang, aiConfigs, controller)
                     .then(res => {
-                        if (
-                            itemId === String(this.getItem()._id) &&
-                            this.translationAbort === controller &&
-                            this.getState().translationRunId === newRunId
-                        ) {
+                        if (isCurrent()) {
                             this.updateState({ titleTranslation: res || "" })
                             if (res) {
                                 this.injectTitleTranslation(res).catch(console.warn)
                             }
-                            this.saveTranslationCache()
+                            this.saveTranslationCache(itemId)
                         }
                     })
                     .catch(err => {
@@ -376,7 +442,8 @@ export class ArticleAIHandler {
                     aiConfigs,
                     controller,
                     itemId,
-                    newRunId
+                    newRunId,
+                    skip
                 )
             } else {
                 await this.translateFullContentFallback(
@@ -389,23 +456,20 @@ export class ArticleAIHandler {
                 )
             }
 
-            if (
-                itemId === String(this.getItem()._id) &&
-                this.translationAbort === controller &&
-                this.getState().translationRunId === newRunId
-            ) {
+            if (isCurrent()) {
                 this.updateState({ translationLoading: false })
                 await this.webviewExecutor.executeScript(
                     ArticleScripts.getTranslationSpinnerScript(false)
                 )
-                await this.saveTranslationCache()
+                if (!isCurrent()) return
+                await this.saveTranslationCache(itemId)
                 // If some paragraphs failed, start watching for the user
                 // clicking the "retry" hint so we can re-run just the failed
-                // ones (successful paragraphs come back from cache).
-                if (this.hasFailedTranslations()) this.startRetryWatcher()
+                // ones.
+                if (isCurrent() && this.hasFailedTranslations()) this.startRetryWatcher()
             }
         } catch (error) {
-            this.handleTranslationError(error, itemId, controller, newRunId)
+            if (isCurrent()) await this.handleTranslationError(error, opts?.silent)
         }
     }
 
@@ -504,6 +568,9 @@ export class ArticleAIHandler {
             await this.webviewExecutor.executeScript(
                 ArticleScripts.getInsertTranslationsBatchScript(matches)
             )
+            if (!this.disposed && matches.some(t => isFailedTranslation(t.translated))) {
+                this.startRetryWatcher()
+            }
         }
 
         if (used.size === 0) {
@@ -524,6 +591,7 @@ export class ArticleAIHandler {
      * Cleanup on unmount or item change
      */
     cleanup(): void {
+        this.disposed = true
         if (this.summaryAbort) this.summaryAbort.abort()
         if (this.translationAbort) this.translationAbort.abort()
         this.stopRetryWatcher()
@@ -531,43 +599,28 @@ export class ArticleAIHandler {
 
     /** Whether the current state has any paragraph marked as failed. */
     private hasFailedTranslations(): boolean {
-        return this.getState().aiTranslation.some(
-            t =>
-                t &&
-                typeof t.translated === "string" &&
-                (t.translated.includes("[翻译失败") || t.translated.includes("Translation failed"))
-        )
+        return this.getState().aiTranslation.some(t => t && isFailedTranslation(t.translated))
     }
 
     /**
      * Polls the webview for the "user clicked a failed-paragraph hint" flag.
-     * When set, re-runs translation. Successful paragraphs are served from
-     * cache by translateArticle's normal flow; only the failed ones hit the
-     * API again.
+     * When set, re-runs the translation with only the failed paragraphs going
+     * back to the API; the paragraphs that succeeded are carried over.
      */
     private startRetryWatcher(): void {
         this.stopRetryWatcher()
-        this.retryPollHandle = setInterval(() => {
+        const timer = setInterval(() => {
             if (this.retrying) return
             this.webviewExecutor
                 .executeScript<boolean>(ArticleScripts.getFailedRetryFlagScript())
                 .then(clicked => {
-                    if (!clicked) return
+                    if (!clicked || this.retryPollHandle !== timer) return
                     if (this.retrying) return
                     this.retrying = true
-                    // Clear the failed markers from React state so the next
-                    // run re-fetches those paragraphs; keep the good ones.
-                    const kept = this.getState().aiTranslation.filter(
-                        t =>
-                            t &&
-                            !(
-                                typeof t.translated === "string" &&
-                                (t.translated.includes("[翻译失败") ||
-                                    t.translated.includes("Translation failed"))
-                            )
-                    )
-                    this.updateState({ aiTranslation: kept, translationLoading: true })
-                    this.translateArticle()
+                    // Only the paragraphs without a usable translation go
+                    // back to the API; translateArticle carries the others
+                    // over from the previous run.
+                    this.translateArticle(undefined, { retryFailed: true })
                         .catch(err => console.warn("[AI] retry translation failed:", err))
                         .finally(() => {
                             this.retrying = false
@@ -577,6 +630,7 @@ export class ArticleAIHandler {
                     /* webview not ready / gone — ignore, polling continues */
                 })
         }, 1000)
+        this.retryPollHandle = timer
     }
 
     private stopRetryWatcher(): void {
@@ -723,13 +777,18 @@ export class ArticleAIHandler {
         }
     }
 
+    /**
+     * @param skip indexes of paragraphs that already have a translation (a
+     *   retry); they keep the slot they were given by the caller
+     */
     private async translateParagraphs(
         texts: string[],
         targetLang: "zh" | "en",
         config: ExtendedAiConfig,
         signal: AbortController,
         itemId: string,
-        runId: number
+        runId: number,
+        skip?: Set<number>
     ): Promise<void> {
         // Buffer translated paragraphs and flush in batches to avoid an
         // N-render / N-IPC storm (one setState + one executeScript per
@@ -738,6 +797,7 @@ export class ArticleAIHandler {
         const pending = new Map<number, string>()
         let flushTimer: ReturnType<typeof setTimeout> | null = null
         const isStale = () =>
+            signal.signal.aborted ||
             itemId !== String(this.getItem()._id) ||
             this.translationAbort !== signal ||
             this.getState().translationRunId !== runId
@@ -763,11 +823,18 @@ export class ArticleAIHandler {
             this.insertTranslatedParagraphs(batch)
         }
 
+        // Everything the user configured has to reach the client: the custom
+        // prompt, and the advanced limits — which used to be dropped here, so
+        // the body always ran on the built-in defaults.
         await translateTextByParagraph(
             {
                 baseUrl: config.baseUrl,
                 apiKey: config.apiKey,
                 defaultModel: config.defaultModel,
+                concurrency: config.concurrency,
+                maxParagraphsPerRequest: config.maxParagraphsPerRequest,
+                maxTextLengthPerRequest: config.maxTextLengthPerRequest,
+                prompts: config.prompts,
             },
             texts,
             (index, translatedText) => {
@@ -779,7 +846,8 @@ export class ArticleAIHandler {
                 flushTimer = setTimeout(flush, 120)
             },
             signal.signal,
-            targetLang
+            targetLang,
+            skip
         )
 
         // Final flush for any buffered results.
@@ -802,6 +870,7 @@ export class ArticleAIHandler {
                     baseUrl: config.baseUrl,
                     apiKey: config.apiKey,
                     defaultModel: config.defaultModel,
+                    prompts: config.prompts,
                 },
                 [rootText],
                 (i, translatedText) => {
@@ -824,60 +893,36 @@ export class ArticleAIHandler {
         }
     }
 
-    private async saveTranslationCache(): Promise<void> {
+    private async saveTranslationCache(itemId: string): Promise<void> {
         const state = this.getState()
         try {
-            // Only cache entries that actually have usable translations.
-            // Drop paragraphs that failed (empty after retry exhaustion, or
-            // carrying a failure marker) instead of discarding the whole
-            // batch — the good paragraphs should still be cached so they don't
-            // re-hit the API on the next open.
-            const cacheable = state.aiTranslation.filter(
-                t =>
-                    t &&
-                    t.translated &&
-                    t.translated.trim().length > 0 &&
-                    !t.translated.includes("[翻译失败") &&
-                    !t.translated.includes("Translation failed")
-            )
-            if (cacheable.length === 0) {
-                console.warn("[ArticleAI] No cacheable translations, skipping cache save.")
-                return
-            }
-            await window.settings.saveAITranslation(
-                String(this.getItem()._id),
-                JSON.stringify(cacheable)
-            )
+            const cacheable = state.aiTranslation.filter(t => t?.translated?.trim())
+            // Keep failure markers beside successful paragraphs so they can
+            // still be retried after reopening the article.
+            if (!cacheable.some(t => !isFailedTranslation(t.translated))) return
+            await window.settings.saveAITranslation(itemId, JSON.stringify(cacheable))
             if (state.titleTranslation) {
-                await window.settings.saveTitleTranslation(
-                    String(this.getItem()._id),
-                    state.titleTranslation
-                )
+                await window.settings.saveTitleTranslation(itemId, state.titleTranslation)
             }
         } catch (e) {
             console.warn("保存翻译缓存失败:", (e as Error).message)
         }
     }
 
-    private async handleTranslationError(
-        error: unknown,
-        itemId: string,
-        signal: AbortController,
-        runId?: number
-    ): Promise<void> {
-        const err = error as Error & { name?: string }
-        if (err.name === "AbortError" || err.message?.includes("Abort")) return
+    /**
+     * @param silent an automatic run: the failure is logged, not alerted
+     */
+    private async handleTranslationError(error: unknown, silent = false): Promise<void> {
+        const message = error instanceof Error ? error.message : String(error)
 
-        alert(`${intl.get("ai.failed")}: ${err.message}`)
-
-        if (itemId === String(this.getItem()._id) && this.translationAbort === signal) {
-            if (runId !== undefined && this.getState().translationRunId !== runId) return
-
-            this.updateState({ translationLoading: false, showTranslation: false })
-            await this.webviewExecutor.executeScript(
-                ArticleScripts.getTranslationSpinnerScript(false)
-            )
+        if (silent) {
+            console.warn("[AI] Auto-translation failed:", message)
+        } else {
+            alert(`${intl.get("ai.failed")}: ${message}`)
         }
+
+        this.updateState({ translationLoading: false, showTranslation: false })
+        await this.webviewExecutor.executeScript(ArticleScripts.getTranslationSpinnerScript(false))
     }
 
     private insertTranslatedParagraphs(items: Array<{ index: number; translated: string }>): void {

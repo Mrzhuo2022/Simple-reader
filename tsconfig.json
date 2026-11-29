@@ -4,6 +4,7 @@
       "resolveJsonModule": true,
       "esModuleInterop": true,
       "skipLibCheck": true,
+      "isolatedModules": true,
       "target": "ES2019",
       "module": "CommonJS"
     }

@@ -22,7 +22,7 @@ sdbSchema
     .addNullable(["iconurl", "serviceRef", "rules", "image"])
     .addIndex("idxURL", ["url"], true)
 
-const idbSchema = lf.schema.create("itemsDB", 6)
+const idbSchema = lf.schema.create("itemsDB", 7)
 idbSchema
     .createTable("items")
     .addColumn("_id", lf.Type.INTEGER)
@@ -58,10 +58,8 @@ idbSchema
     ])
     .addIndex("idxDate", ["date"], false, lf.Order.DESC)
     .addIndex("idxService", ["serviceRef"], false)
-    // Index on the source column: it is the join/filter key for feed loading,
-    // mark-all-read, unread counts and source deletion — previously every one
-    // of those scanned without a covering index.
     .addIndex("idxSource", ["source"], false)
+    .addIndex("idxGuid", ["guid"], false)
 
 export let sourcesDB: lf.Database
 export let sources: lf.schema.Table
@@ -107,12 +105,17 @@ async function onUpgradeItemDB(rawDb: lf.raw.BackStore) {
         // identity (see checkItems in models/source).
         await rawDb.addTableColumn("items", "guid", null)
     }
+    // v7 changes only the index definitions, which Lovefield rebuilds from the rows.
 }
 
 export async function init() {
-    sourcesDB = await sdbSchema.connect({ onUpgrade: onUpgradeSourceDB })
+    const [sourceDatabase, itemDatabase] = await Promise.all([
+        sdbSchema.connect({ onUpgrade: onUpgradeSourceDB }),
+        idbSchema.connect({ onUpgrade: onUpgradeItemDB }),
+    ])
+    sourcesDB = sourceDatabase
     sources = sourcesDB.getSchema().table("sources")
-    itemsDB = await idbSchema.connect({ onUpgrade: onUpgradeItemDB })
+    itemsDB = itemDatabase
     items = itemsDB.getSchema().table("items")
     if (window.settings.getNeDBStatus()) {
         await migrateNeDB()

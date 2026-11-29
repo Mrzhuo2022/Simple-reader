@@ -139,18 +139,18 @@ export function getCache(itemId: string): AICacheEntry | null {
 }
 
 /**
- * Total size of the AI cache file on disk, in bytes. Returns 0 before the
- * cache is initialized or if the file does not exist yet.
+ * Total size of the AI cache, in bytes: the size of the JSON the cache file
+ * holds. Returns 0 before the cache is initialized or when it is empty.
  */
 export function getCacheSize(): number {
-    if (!cacheFilePath) return 0
+    if (!cacheFilePath || cacheData.size === 0) return 0
+    // Measured from the in-memory data rather than the file on disk: the file
+    // is written on a debounce, so right after a clear it still had its old
+    // size and the settings page kept showing it.
     try {
-        return fs.statSync(cacheFilePath).size
+        return Buffer.byteLength(JSON.stringify(Object.fromEntries(cacheData)), "utf8")
     } catch (error) {
-        // A missing cache file simply means nothing cached yet.
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-            console.error("Failed to get cache size:", error)
-        }
+        console.error("Failed to compute cache size:", error)
         return 0
     }
 }

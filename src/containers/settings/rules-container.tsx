@@ -13,10 +13,10 @@ const mapStateToProps = createSelector([getSources], sources => ({
 }))
 
 const mapDispatchToProps = (dispatch: AppDispatch) => ({
-    updateSourceRules: (source: RSSSource, rules: SourceRule[]) => {
-        source.rules = rules
-        dispatch(updateSource(source))
-    },
+    // A new object rather than a mutation of the state object: reducers and
+    // memoized selectors rely on the identity change.
+    updateSourceRules: (source: RSSSource, rules: SourceRule[]) =>
+        dispatch(updateSource({ ...source, rules })),
 })
 
 const RulesTabContainer = connect(mapStateToProps, mapDispatchToProps)(RulesTab)

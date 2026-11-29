@@ -369,7 +369,8 @@ class RulesTab extends React.Component<RulesTabProps, RulesTabState> {
         this.setState({ editIndex: index })
     }
     deleteRules = () => {
-        const rules = this.getSourceRules()
+        // Copy first: the list belongs to the store state.
+        const rules = [...this.getSourceRules()]
         for (const i of this.state.selectedRules) rules[i] = null
         const source = this.props.sources[parseInt(this.state.sid)]
         this.props.updateSourceRules(

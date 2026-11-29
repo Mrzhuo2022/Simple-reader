@@ -3,6 +3,8 @@ jest.mock("../../../db", () => ({}))
 import { minifluxServiceHooks, MinifluxConfigs } from "../miniflux"
 import { SyncService } from "../../../../schema-types"
 import { RSSSource } from "../../source"
+import { SourceRule } from "../../rule"
+import { FilterType } from "../../feed"
 import { AppDispatch } from "../../../utils"
 
 global.fetch = jest.fn()
@@ -106,7 +108,7 @@ describe("minifluxServiceHooks.updateSources", () => {
 
 describe("minifluxServiceHooks.fetchItems", () => {
     it("parses entries into RSSItem shape", async () => {
-        const configs = makeConfigs({ lastId: 0 })
+        const configs = Object.freeze(makeConfigs({ lastId: 0 }))
         const source = new RSSSource("https://a.com/feed", "A")
         source.sid = 1
         source.serviceRef = "5"
@@ -139,6 +141,7 @@ describe("minifluxServiceHooks.fetchItems", () => {
         expect(items[0].serviceRef).toBe("100")
         expect(items[0].thumb).toBe("https://a.com/x.png")
         expect(nextConfigs.lastId).toBe(100)
+        expect(configs.lastId).toBe(0)
     })
 
     it("returns empty when no entries", async () => {
@@ -150,6 +153,58 @@ describe("minifluxServiceHooks.fetchItems", () => {
         )
         expect(items).toEqual([])
         expect(configs.lastId).toBe(7)
+    })
+
+    it("sends rule-triggered read/starred changes to the service", async () => {
+        const source = new RSSSource("https://a.com/feed", "A")
+        source.sid = 1
+        source.serviceRef = "5"
+        // Matches every entry (empty pattern): mark read and star.
+        source.rules = [
+            new SourceRule(
+                "",
+                ["r-true", "s-true"],
+                FilterType.Default | FilterType.ShowHidden,
+                true
+            ),
+        ]
+        const state = { service: makeConfigs({ lastId: 0 }), sources: { 1: source } }
+        mockJsonOnce({
+            total: 1,
+            entries: [
+                {
+                    id: 100,
+                    status: "unread",
+                    title: "Hello",
+                    url: "https://a.com/1",
+                    published_at: "2026-01-01T00:00:00Z",
+                    created_at: "2026-01-01T00:00:00Z",
+                    content: "<p>hi</p>",
+                    author: "alice",
+                    starred: false,
+                    feed: {
+                        id: 5,
+                        feed_url: "https://a.com/feed",
+                        title: "A",
+                        category: { title: "c" },
+                    },
+                },
+            ],
+        })
+        mockJsonOnce({}, 204) // PUT /entries  (status: read)
+        mockJsonOnce({}) // PUT /entries/100/bookmark
+
+        const [items] = await runThunk(minifluxServiceHooks.fetchItems() as never, state)
+
+        expect(items[0].hasRead).toBe(true)
+        expect(items[0].starred).toBe(true)
+        // The hooks are thunks; they must be dispatched, not merely called.
+        const [statusUrl, statusInit] = mockFetch.mock.calls[1]
+        expect(String(statusUrl)).toBe("https://miniflux.example.com/v1/entries")
+        expect(statusInit.method).toBe("PUT")
+        expect(JSON.parse(statusInit.body)).toEqual({ entry_ids: [100], status: "read" })
+        const [starUrl] = mockFetch.mock.calls[2]
+        expect(String(starUrl)).toBe("https://miniflux.example.com/v1/entries/100/bookmark")
     })
 })
 

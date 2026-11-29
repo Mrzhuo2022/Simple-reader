@@ -3,7 +3,6 @@ import { ThunkAction, ThunkDispatch } from "redux-thunk"
 import { AnyAction } from "redux"
 import { RootState } from "./reducer"
 import Parser from "rss-parser"
-import Url from "url"
 import { SearchEngines } from "../schema-types"
 
 export enum ActionStatus {
@@ -16,6 +15,27 @@ export enum ActionStatus {
 export type AppThunk<ReturnType = void> = ThunkAction<ReturnType, RootState, unknown, AnyAction>
 
 export type AppDispatch = ThunkDispatch<RootState, undefined, AnyAction>
+
+export async function mapWithConcurrency<T, R>(
+    values: readonly T[],
+    concurrency: number,
+    run: (value: T) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+    const results: PromiseSettledResult<R>[] = new Array(values.length)
+    let nextIndex = 0
+    const worker = async () => {
+        while (nextIndex < values.length) {
+            const index = nextIndex++
+            try {
+                results[index] = { status: "fulfilled", value: await run(values[index]) }
+            } catch (reason) {
+                results[index] = { status: "rejected", reason }
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, worker))
+    return results
+}
 
 const rssParser = new Parser({
     customFields: {
@@ -80,6 +100,23 @@ export function matchShortcut(
     )
 }
 
+/**
+ * Whether a key pressed inside the article webview has to be treated as the
+ * user typing. In webpage mode the webview is a real site with its own
+ * inputs, so an unmodified key press there — "h" in a search box, an arrow
+ * key while reading — must not act as a shortcut. What cannot be typed still
+ * counts as a shortcut: keys held with Ctrl/Alt/Meta, and function keys.
+ * Shift alone does not count as a modifier (it types uppercase).
+ */
+export function isTypingInWebpage(
+    input: { key: string; control: boolean; meta: boolean; alt: boolean },
+    loadWebpage: boolean
+): boolean {
+    if (!loadWebpage) return false
+    if (input.control || input.meta || input.alt) return false
+    return !/^F([1-9]|1[0-2])$/.test(input.key)
+}
+
 const CHARSET_RE = /charset=([^()<>@,;:"/[\]?.=\s]*)/i
 const XML_ENCODING_RE = /^<\?xml.+encoding="(.+?)".*?\?>/i
 export async function decodeFetchResponse(response: Response, isHTML = false) {
@@ -108,7 +145,7 @@ export async function decodeFetchResponse(response: Response, isHTML = false) {
     return content
 }
 
-export async function parseRSS(url: string, signal?: AbortSignal) {
+export async function parseRSS(url: string, signal = AbortSignal.timeout(30000)) {
     let result: Response
     try {
         result = await fetch(url, { credentials: "omit", signal })
@@ -130,7 +167,7 @@ export const domParser = new DOMParser()
 
 export async function fetchFavicon(url: string) {
     try {
-        const baseUrl = url.split("/").slice(0, 3).join("/")
+        const baseUrl = new URL("/", url).href
         // Bounded probing: a slow or hanging site must not stall the whole
         // favicon backfill batch (it runs on startup after the first fetch).
         const result = await fetch(baseUrl, {
@@ -149,16 +186,16 @@ export async function fetchFavicon(url: string) {
                 // 兼容更多 rel 写法（如 "icon shortcut"、"apple-touch-icon" 等），只要包含 "icon" 即视为图标
                 if (!/\bicon\b/i.test(rel)) continue
 
-                const parsedUrl = Url.parse(baseUrl)
-                if (href.startsWith("//") && parsedUrl.protocol) {
-                    return parsedUrl.protocol + href
+                try {
+                    const iconUrl = new URL(href, result.url || baseUrl)
+                    if (urlTest(iconUrl.href) && (await validateFavicon(iconUrl.href)))
+                        return iconUrl.href
+                } catch {
+                    // Try the next icon link or the conventional favicon path.
                 }
-
-                // 使用 url.resolve 统一处理绝对路径、根路径和相对路径（如 "favicon.ico"）
-                return Url.resolve(baseUrl, href)
             }
         }
-        const fallback = baseUrl + "/favicon.ico"
+        const fallback = new URL("favicon.ico", baseUrl).href
         if (await validateFavicon(fallback)) {
             return fallback
         } else {
@@ -192,10 +229,15 @@ export function htmlDecode(input: string) {
     return doc.documentElement.textContent
 }
 
-export const urlTest = (s: string) =>
-    /https?:\/\/(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,63}\b([-a-zA-Z0-9()@:%_+.~#?&//=]*)/gi.test(
-        s
-    )
+export const urlTest = (value: string): boolean => {
+    if (!/^https?:\/\/[^/\s]/i.test(value)) return false
+    try {
+        const url = new URL(value)
+        return !url.username && !url.password
+    } catch {
+        return false
+    }
+}
 
 export const getWindowBreakpoint = () => window.outerWidth >= 1440
 

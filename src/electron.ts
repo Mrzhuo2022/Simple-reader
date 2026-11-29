@@ -114,6 +114,8 @@ function main() {
     // the user explicitly quit from the tray menu (or via Cmd/Ctrl+Q on macOS) or
     // has chosen "quit on close" in settings.
     winManager.shouldHideOnClose = () => store.get("closeToTray", true) && !trayManager.isQuitting()
+    // Quit requests such as the macOS dock menu must bypass the close handler.
+    app.on("before-quit", () => trayManager.markQuitting())
     // Rebuild the tray menu when the locale changes so labels follow the
     // configured language without an app restart.
     store.onDidChange("locale", () => trayManager.refreshMenu())
@@ -130,18 +132,18 @@ function main() {
         if (restarting) {
             restarting = false
             winManager.createWindow()
-        } else if (trayManager.isQuitting()) {
+        } else if (trayManager.isQuitting() || !store.get("closeToTray", true)) {
+            // Quit from the tray, or close-to-tray is off: the setting promises
+            // the app quits when the window is closed, not that it keeps
+            // running in the tray without a window.
             app.quit()
         }
-        // Otherwise (window closed by user): stay alive in the tray; the user can
-        // reopen via the tray icon or quit via the tray menu.
+        // Otherwise the window was destroyed without a user quit: stay alive in
+        // the tray; the user can reopen via the tray icon or quit via the tray
+        // menu.
     })
 
-    // Keys that may be written by importing settings. A fixed whitelist keeps
-    // a compromised renderer from planting arbitrary store entries (e.g. the
-    // updater cache keys). useNeDB is included because restoring a nedb-era
-    // backup must re-trigger the nedb migration on restart; the renderer can
-    // set it through set-nedb-status anyway, so excluding it adds nothing.
+    // Keep internal keys such as the updater cache out of imported settings.
     const IMPORTABLE_KEYS: (keyof SchemaTypes)[] = [
         "version",
         "theme",
@@ -158,26 +160,40 @@ function main() {
         "serviceConfigs",
         "filterType",
         "listViewConfigs",
-        "useNeDB",
         "shortcuts",
         "closeToTray",
     ]
 
     ipcMain.handle("import-all-settings", (_, configs: SchemaTypes) => {
-        restarting = true
-        store.clear()
-        for (const key of IMPORTABLE_KEYS) {
-            if (key in configs) {
-                store.set(key, configs[key])
+        const previous = store.store
+        try {
+            store.store = Object.fromEntries(
+                IMPORTABLE_KEYS.filter(key => Object.hasOwn(configs, key)).map(key => [
+                    key,
+                    configs[key],
+                ])
+            ) as SchemaTypes
+            // The renderer has already converted any imported NeDB data.
+            store.set("useNeDB", false)
+            if (Object.hasOwn(configs, "aiConfigs")) {
+                if (
+                    !configs.aiConfigs ||
+                    typeof configs.aiConfigs !== "object" ||
+                    Array.isArray(configs.aiConfigs) ||
+                    (configs.aiConfigs.apiKey != null &&
+                        typeof configs.aiConfigs.apiKey !== "string")
+                ) {
+                    throw new Error("Invalid AI settings in backup")
+                }
+                setAIConfigs(configs.aiConfigs)
             }
+            performUpdate(store)
+            nativeTheme.themeSource = store.get("theme", ThemeSettings.Default)
+        } catch (error) {
+            store.store = previous
+            throw error
         }
-        // aiConfigs goes through the dedicated setter so the imported API
-        // key is sealed with the OS keyring like every other write path.
-        if ("aiConfigs" in configs) {
-            setAIConfigs(configs.aiConfigs)
-        }
-        performUpdate(store)
-        nativeTheme.themeSource = store.get("theme", ThemeSettings.Default)
+        restarting = true
         // Wait for the theme update to propagate before closing the window on macOS to avoid visual glitches
         const closeDelay = process.platform === "darwin" ? 1000 : 0
         setTimeout(() => {

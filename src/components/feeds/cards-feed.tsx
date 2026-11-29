@@ -31,7 +31,7 @@ class CardsFeed extends React.Component<FeedProps> {
     }
 
     getItemCountForPage = () => {
-        const elemPerRow = Math.floor(this.state.width / 280)
+        const elemPerRow = Math.max(1, Math.floor(this.state.width / 280))
         const rows = Math.ceil(this.state.height / 304)
         return elemPerRow * rows
     }
@@ -40,8 +40,9 @@ class CardsFeed extends React.Component<FeedProps> {
     }
 
     flexFixItems = () => {
-        const elemPerRow = Math.floor(this.state.width / 280)
+        const elemPerRow = Math.max(1, Math.floor(this.state.width / 280))
         const elemLastRow = this.props.items.length % elemPerRow
+        if (elemLastRow === 0) return this.props.items
         const items = [...this.props.items]
         for (let i = 0; i < elemPerRow - elemLastRow; i += 1) items.push(null)
         return items
@@ -82,14 +83,15 @@ class CardsFeed extends React.Component<FeedProps> {
                     id="refocus"
                     className="cards-feed-container"
                     shouldReceiveFocus={this.canFocusChild}
-                    data-is-scrollable
-                >
+                    data-is-scrollable>
                     <List
                         className={AnimationClassNames.slideUpIn10}
                         items={this.flexFixItems()}
                         onRenderCell={this.onRenderItem}
                         getItemCountForPage={this.getItemCountForPage}
                         getPageHeight={this.getPageHeight}
+                        renderedWindowsAhead={1}
+                        renderedWindowsBehind={1}
                         ignoreScrollingState
                         usePageCache
                     />

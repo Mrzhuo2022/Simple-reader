@@ -96,10 +96,28 @@ export class TrayManager {
 
         this.tray.setToolTip("Simple Reader")
 
+        // The menu offers Show or Hide for the main window, so it has to be
+        // rebuilt whenever that window starts or stops being the active one.
+        // The window usually exists by now; later ones (after a settings
+        // restart) arrive through browser-window-created.
+        app.on("browser-window-created", (_, win) => this.watchWindow(win))
+        this.watchWindow(this.manager.mainWindow)
+
         // Left-click toggles window visibility (see toggleWindow).
         this.tray.on("click", () => this.toggleWindow())
 
         this.refreshMenu()
+    }
+
+    private watched: Electron.BrowserWindow | null = null
+    private watchWindow(win: Electron.BrowserWindow | null): void {
+        if (!win || this.watched === win) return
+        this.watched = win
+        const refresh = () => this.refreshMenu()
+        win.on("show", refresh)
+        win.on("hide", refresh)
+        win.on("focus", refresh)
+        win.on("blur", refresh)
     }
 
     private labelShow(): string {
@@ -112,13 +130,13 @@ export class TrayManager {
         return isZh() ? "退出" : "Quit"
     }
 
-    /** Rebuild the context menu — call when window state changes if needed. */
+    /** Rebuild the context menu; call whenever the locale or window state changes. */
     refreshMenu(): void {
         if (!this.tray) return
-        const visible = this.isWindowVisible()
+        const active = this.isWindowActive()
         const menu = Menu.buildFromTemplate([
             {
-                label: visible ? this.labelHide() : this.labelShow(),
+                label: active ? this.labelHide() : this.labelShow(),
                 click: () => this.toggleWindow(),
             },
             { type: "separator" },
@@ -130,9 +148,10 @@ export class TrayManager {
         this.tray.setContextMenu(menu)
     }
 
-    private isWindowVisible(): boolean {
+    /** The window toggleWindow() would hide: on screen and in front. */
+    private isWindowActive(): boolean {
         const win = this.manager.mainWindow
-        return !!win && !win.isDestroyed() && win.isVisible()
+        return !!win && !win.isDestroyed() && win.isVisible() && win.isFocused()
     }
 
     /** Show, hide, or restore+focus the main window depending on its state. */
@@ -151,13 +170,16 @@ export class TrayManager {
         this.refreshMenu()
     }
 
-    /** Quit the whole app from the tray (bypasses the hide-to-tray intercept). */
     private quitting = false
     isQuitting(): boolean {
         return this.quitting
     }
-    quit(): void {
+    markQuitting(): void {
         this.quitting = true
+    }
+    /** Quit the whole app from the tray (bypasses the hide-to-tray intercept). */
+    quit(): void {
+        this.markQuitting()
         app.quit()
     }
 }

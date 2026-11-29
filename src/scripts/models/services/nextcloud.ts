@@ -140,7 +140,7 @@ export const nextcloudServiceHooks: ServiceHooks = {
 
     fetchItems: () => async (_, getState) => {
         const state = getState()
-        const configs = state.service as NextcloudConfigs
+        const configs = { ...(state.service as NextcloudConfigs) }
         let items = new Array<NextcloudItem>()
         configs.lastModified = configs.lastModified || 0
         configs.lastId = configs.lastId || 0
@@ -189,11 +189,16 @@ export const nextcloudServiceHooks: ServiceHooks = {
             }
 
             const parsedItems = new Array<RSSItem>()
+            const serviceWrites: Promise<Response[]>[] = []
             items.forEach(i => {
                 if (i.body === null || i.url === null) return
                 const unreadItem = i.unread
                 const starredItem = i.starred
                 const source = fidMap.get(String(i.feedId))
+                // The feed is not among the local sources (added on the server
+                // mid-sync, or its insert failed); one entry must not fail the
+                // whole fetch.
+                if (source === undefined) return
                 const dom = domParser.parseFromString(i.body, "text/html")
                 const item = {
                     source: source.sid,
@@ -221,13 +226,18 @@ export const nextcloudServiceHooks: ServiceHooks = {
                 }
                 // Apply rules and sync back to the service
                 if (source.rules) SourceRule.applyAll(source.rules, item)
-                if (unreadItem && item.hasRead)
-                    markItems(configs, item.hasRead ? "read" : "unread", "POST", [i.id])
+                if (unreadItem === item.hasRead)
+                    serviceWrites.push(
+                        markItems(configs, item.hasRead ? "read" : "unread", "POST", [i.id])
+                    )
                 if (starredItem !== Boolean(item.starred))
-                    markItems(configs, item.starred ? "star" : "unstar", "POST", [i.id])
+                    serviceWrites.push(
+                        markItems(configs, item.starred ? "star" : "unstar", "POST", [i.id])
+                    )
 
                 parsedItems.push(item)
             })
+            await Promise.allSettled(serviceWrites)
             return [parsedItems, configs]
         } else {
             return [[], configs]
@@ -248,7 +258,8 @@ export const nextcloudServiceHooks: ServiceHooks = {
         const query = lf.op.and.apply(null, predicates)
         const rows = await db.itemsDB.select(db.items.serviceRef).from(db.items).where(query).exec()
         const refs = rows.map(row => parseInt(row["serviceRef"]))
-        markItems(configs, "unread", "POST", refs)
+        // "unread" is what markUnread sends; marking read goes to /items/read.
+        await markItems(configs, "read", "POST", refs)
     },
 
     markRead: (item: RSSItem) => async (_, getState) => {

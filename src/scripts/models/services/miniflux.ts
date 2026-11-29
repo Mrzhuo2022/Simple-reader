@@ -133,9 +133,9 @@ export const minifluxServiceHooks: ServiceHooks = {
     // NOTE: miniflux endpoint /entries default order with "published at", and does not offer "created_at"
     //          but does offer id sort, directly correlated with "created". some feeds give strange published_at.
 
-    fetchItems: () => async (_, getState) => {
+    fetchItems: () => async (dispatch, getState) => {
         const state = getState()
-        const configs = state.service as MinifluxConfigs
+        const configs = { ...(state.service as MinifluxConfigs) }
         const items: Entry[] = []
         let entriesResponse: Entries
 
@@ -185,6 +185,8 @@ export const minifluxServiceHooks: ServiceHooks = {
         // map item objects to rssitem type while appling rules (if exist)
         // Skip entries whose feed has no local source (added on the server
         // mid-sync or failed to insert); the whole fetch would otherwise die.
+        // Rule-triggered writes are collected and awaited after the loop.
+        const serviceWrites = new Array<Promise<unknown>>()
         const parsedItems = items
             .filter(item => sourceMap.has(item.feed.id.toString()))
             .map(item => {
@@ -216,18 +218,33 @@ export const minifluxServiceHooks: ServiceHooks = {
 
                 if (source.rules) {
                     SourceRule.applyAll(source.rules, parsedItem)
+                    // The hooks are thunks: they only do anything when
+                    // dispatched. Calling them bare left rule-triggered
+                    // read/starred changes local-only, and the next sync
+                    // reverted them to the server's state.
                     if ((item.status === "read") !== parsedItem.hasRead) {
-                        if (parsedItem.hasRead) minifluxServiceHooks.markRead(parsedItem)
-                        else minifluxServiceHooks.markUnread(parsedItem)
+                        serviceWrites.push(
+                            dispatch(
+                                parsedItem.hasRead
+                                    ? minifluxServiceHooks.markRead(parsedItem)
+                                    : minifluxServiceHooks.markUnread(parsedItem)
+                            )
+                        )
                     }
                     if (item.starred !== parsedItem.starred) {
-                        if (parsedItem.starred) minifluxServiceHooks.star(parsedItem)
-                        else minifluxServiceHooks.unstar(parsedItem)
+                        serviceWrites.push(
+                            dispatch(
+                                parsedItem.starred
+                                    ? minifluxServiceHooks.star(parsedItem)
+                                    : minifluxServiceHooks.unstar(parsedItem)
+                            )
+                        )
                     }
                 }
 
                 return parsedItem
             })
+        await Promise.allSettled(serviceWrites)
 
         return [parsedItems, configs]
     },

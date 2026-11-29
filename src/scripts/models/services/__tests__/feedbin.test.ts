@@ -148,6 +148,26 @@ describe("feedbinServiceHooks.fetchItems", () => {
         expect(items).toEqual([])
         expect((configs as FeedbinConfigs).lastId).toBe(100)
     })
+
+    it("skips entries whose feed has no local source instead of failing", async () => {
+        const state = { service: makeConfigs({ lastId: 0 }), sources: {} }
+        mockJsonOnce([
+            {
+                id: 100,
+                feed_id: 5,
+                title: "Hello",
+                author: "alice",
+                content: "<p>body</p>",
+                url: "https://a.com/1",
+                published: "2026-01-01T00:00:00Z",
+                created_at: "2026-01-01T00:00:01Z",
+            },
+        ])
+        mockJsonOnce([100])
+        mockJsonOnce([])
+        const [items] = await runThunk(feedbinServiceHooks.fetchItems() as never, state)
+        expect(items).toEqual([])
+    })
 })
 
 describe("feedbin mark actions", () => {

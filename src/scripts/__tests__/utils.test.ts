@@ -8,6 +8,7 @@ import {
     platformCtrl,
     getWindowBreakpoint,
     matchShortcut,
+    isTypingInWebpage,
 } from "../utils"
 
 describe("utils", () => {
@@ -61,11 +62,14 @@ describe("utils", () => {
             expect(urlTest("https://example.com")).toBe(true)
             expect(urlTest("http://example.com/path?query=1")).toBe(true)
             expect(urlTest("https://www.example.co.uk/a/b")).toBe(true)
+            expect(urlTest("http://localhost:8080/feed")).toBe(true)
+            expect(urlTest("http://[::1]:8080/feed")).toBe(true)
         })
 
         it("rejects non-URLs", () => {
             expect(urlTest("not a url")).toBe(false)
             expect(urlTest("ftp://example.com")).toBe(false)
+            expect(urlTest("prefix https://example.com/feed")).toBe(false)
             expect(urlTest("")).toBe(false)
         })
 
@@ -170,6 +174,36 @@ describe("utils", () => {
         it("returns false for missing shortcuts", () => {
             expect(matchShortcut(undefined, ev("k", { ctrl: true }))).toBe(false)
             expect(matchShortcut("", ev("k", { ctrl: true }))).toBe(false)
+        })
+    })
+
+    describe("isTypingInWebpage", () => {
+        const key = (
+            k: string,
+            mods: Partial<{ control: boolean; meta: boolean; alt: boolean }> = {}
+        ) => ({ key: k, control: !!mods.control, meta: !!mods.meta, alt: !!mods.alt })
+
+        it("is never typing in the article view", () => {
+            // Every key stays a shortcut when the article itself is shown.
+            for (const k of ["h", "ArrowLeft", "F5", " "]) {
+                expect(isTypingInWebpage(key(k), false)).toBe(false)
+            }
+        })
+
+        it("treats an unmodified key in a real page as typing", () => {
+            // "h" in the site's search box used to hide the article, "l"
+            // toggled the view, arrows moved to the next article.
+            for (const k of ["h", "H", "5", " ", "Enter", "ArrowLeft", "ArrowDown"]) {
+                expect(isTypingInWebpage(key(k), true)).toBe(true)
+            }
+        })
+
+        it("still lets modifier combinations and function keys through", () => {
+            expect(isTypingInWebpage(key("l", { control: true }), true)).toBe(false)
+            expect(isTypingInWebpage(key("s", { alt: true }), true)).toBe(false)
+            expect(isTypingInWebpage(key("t", { meta: true }), true)).toBe(false)
+            expect(isTypingInWebpage(key("F5"), true)).toBe(false)
+            expect(isTypingInWebpage(key("F12"), true)).toBe(false)
         })
     })
 })

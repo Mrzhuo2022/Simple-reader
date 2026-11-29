@@ -1,10 +1,16 @@
 import { connect } from "react-redux"
+import intl from "react-intl-universal"
 import { initIntl, saveSettings, setupAutoFetch } from "../../scripts/models/app"
 import * as db from "../../scripts/db"
 import AppTab from "../../components/settings/app"
 import { importAll } from "../../scripts/settings"
 import { updateUnreadCounts } from "../../scripts/models/source"
 import { AppDispatch } from "../../scripts/utils"
+import type { RootState } from "../../scripts/reducer"
+
+const mapStateToProps = ({ app }: RootState) => ({
+    backupDisabled: !app.sourceInit || app.fetchingItems || app.syncing || app.settings.saving,
+})
 
 const mapDispatchToProps = (dispatch: AppDispatch) => ({
     setLanguage: (option: string) => {
@@ -25,10 +31,21 @@ const mapDispatchToProps = (dispatch: AppDispatch) => ({
     },
     importAll: async () => {
         dispatch(saveSettings())
-        const cancelled = await importAll()
-        if (cancelled) dispatch(saveSettings())
+        try {
+            // Resolves false when the app is about to restart with the imported
+            // settings, true when the user backed out. Only the latter has to
+            // lift the block here — and a rejected import has to as well, or
+            // settings stay stuck on "saving".
+            if (await importAll()) dispatch(saveSettings())
+        } catch (err) {
+            window.utils.showErrorBox(
+                intl.get("app.restore"),
+                err instanceof Error ? err.message : String(err)
+            )
+            dispatch(saveSettings())
+        }
     },
 })
 
-const AppTabContainer = connect(null, mapDispatchToProps)(AppTab)
+const AppTabContainer = connect(mapStateToProps, mapDispatchToProps)(AppTab)
 export default AppTabContainer

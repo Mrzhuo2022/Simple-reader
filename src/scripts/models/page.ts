@@ -10,9 +10,9 @@ import {
     STARRED,
 } from "./feed"
 import { getWindowBreakpoint, AppThunk, ActionStatus } from "../utils"
-import { RSSItem, markRead } from "./item"
+import { RSSItem, markRead, readItemById, cacheItem } from "./item"
 import { SourceActionTypes, DELETE_SOURCE } from "./source"
-import { toggleMenu } from "./app"
+import { pruneItemCache, toggleMenu } from "./app"
 import { ViewType, ViewConfigs } from "../../schema-types"
 
 export const SELECT_PAGE = "SELECT_PAGE"
@@ -195,13 +195,21 @@ export function showItem(feedId: string, item: RSSItem): AppThunk {
         }
     }
 }
-export function showItemFromId(iid: number): AppThunk {
-    return (dispatch, getState) => {
-        const state = getState()
-        const item = state.items[iid]
-        if (!item) return
-        if (!item.hasRead) dispatch(markRead(item))
-        dispatch(showItem(null, item))
+export function showItemFromId(iid: number): AppThunk<Promise<void>> {
+    return async (dispatch, getState) => {
+        const initial = getState()
+        try {
+            const stored = initial.items[iid] ?? await readItemById(iid)
+            const current = getState()
+            const item = current.items[iid] ?? stored
+            if (!item || current.page !== initial.page || !current.sources[item.source]) return
+            if (!current.items[iid]) dispatch(cacheItem(item))
+            if (!item.hasRead) dispatch(markRead(item))
+            dispatch(showItem(null, item))
+            dispatch(pruneItemCache())
+        } catch (error) {
+            console.warn("Failed to open article:", error)
+        }
     }
 }
 
@@ -307,7 +315,7 @@ export function toggleFilter(filter: FilterType): AppThunk {
 export function performSearch(query: string): AppThunk {
     return (dispatch, getState) => {
         const state = getState()
-        if (state.page.searchOn) {
+        if (state.page.searchOn && query !== state.page.filter.search) {
             dispatch(
                 applyFilter({
                     ...state.page.filter,
@@ -385,8 +393,8 @@ export function pageReducer(
                     return {
                         ...state,
                         itemId:
-                            action.feed._id === state.feedId &&
-                            action.items.filter(i => i._id === state.itemId).length === 0
+                            state.itemFromFeed && action.feed._id === state.feedId &&
+                            !action.items.some(item => item._id === state.itemId)
                                 ? null
                                 : state.itemId,
                     }

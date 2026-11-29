@@ -4,6 +4,7 @@ import {
     summarizeArticle,
     translateText,
     translateTextByParagraph,
+    isFailedTranslation,
     AiConfig,
 } from "../aiClient"
 
@@ -264,6 +265,7 @@ describe("aiClient", () => {
             const body = JSON.parse(lastCall[1].body)
             expect(body.messages[0].role).toBe("system")
             expect(body.messages[0].content).toContain("翻译助手")
+            expect(body.messages[0].content).toContain("翻译为英语")
             expect(body.messages[1].content).toBe("Original text")
         })
     })
@@ -405,6 +407,134 @@ describe("aiClient", () => {
 
             // Exactly one fetch call for the whole batch.
             expect((global.fetch as jest.Mock).mock.calls.length).toBe(1)
+        })
+
+        it("keeps a translation that merely mentions a failure", async () => {
+            const translation = "当翻译失败时，系统会回退到原文。"
+            const warn = jest.spyOn(console, "warn").mockImplementation()
+            ;(global.fetch as jest.Mock).mockResolvedValue({
+                ok: true,
+                json: async () => ({ choices: [{ message: { content: translation } }] }),
+            })
+
+            const paragraph = "When the translation failed, the fallback ran."
+            const results = await translateTextByParagraph(mockConfig, [paragraph])
+
+            warn.mockRestore()
+            // Used to be mistaken for a failure notice: three retries, then
+            // the paragraph was replaced by a failure marker.
+            expect(results[0].translated).toBe(translation)
+            expect((global.fetch as jest.Mock).mock.calls.length).toBe(1)
+        })
+
+        it("gives the custom prompt to a batch, followed by the array protocol", async () => {
+            const custom: AiConfig = {
+                ...mockConfig,
+                maxParagraphsPerRequest: 2,
+                prompts: { translation: "TRANSLATE MY WAY" },
+            }
+            ;(global.fetch as jest.Mock).mockResolvedValue({
+                ok: true,
+                json: async () => ({ choices: [{ message: { content: '["一","二"]' } }] }),
+            })
+
+            await translateTextByParagraph(custom, ["one", "two"])
+
+            const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body)
+            // Without the prompt, batches silently ran on the default one.
+            expect(body.messages[0].content).toContain("TRANSLATE MY WAY")
+            expect(body.messages[0].content).toContain("JSON array of 2")
+        })
+
+        it("falls back to single requests with the custom prompt when the batch reply is not JSON", async () => {
+            const custom: AiConfig = {
+                ...mockConfig,
+                maxParagraphsPerRequest: 2,
+                prompts: { translation: "TRANSLATE MY WAY" },
+            }
+            const warn = jest.spyOn(console, "warn").mockImplementation()
+            ;(global.fetch as jest.Mock).mockResolvedValue({
+                ok: true,
+                json: async () => ({
+                    choices: [{ message: { content: "prose instead of an array" } }],
+                }),
+            })
+
+            const results = await translateTextByParagraph(custom, ["one", "two"])
+
+            warn.mockRestore()
+            // The failed batch, then one request per paragraph.
+            expect((global.fetch as jest.Mock).mock.calls.length).toBe(3)
+            expect(results.map(r => r.translated)).toEqual([
+                "prose instead of an array",
+                "prose instead of an array",
+            ])
+        })
+
+        it("leaves skipped paragraphs alone and keeps their slot", async () => {
+            ;(global.fetch as jest.Mock).mockResolvedValue({
+                ok: true,
+                json: async () => ({ choices: [{ message: { content: "译文" } }] }),
+            })
+
+            const results = await translateTextByParagraph(
+                mockConfig,
+                ["a", "b", "c"],
+                undefined,
+                undefined,
+                undefined,
+                new Set([1])
+            )
+
+            const asked = (global.fetch as jest.Mock).mock.calls.map(
+                call => JSON.parse(call[1].body).messages[1].content
+            )
+            expect(asked).toEqual(["a", "c"])
+            expect(results.map(r => r.translated)).toEqual(["译文", "", "译文"])
+        })
+    })
+
+    describe("isFailedTranslation", () => {
+        it("recognizes a reply that is nothing but a failure notice", () => {
+            for (const text of [
+                "[翻译失败]",
+                "[Translation failed]",
+                "Translation Failed",
+                "翻译失败：上游错误",
+                "Translation failed: upstream error",
+                " [翻译失败]…",
+            ]) {
+                expect(isFailedTranslation(text)).toBe(true)
+            }
+        })
+
+        it("does not mistake a translation that talks about a failure", () => {
+            for (const text of [
+                "当翻译失败时，系统会回退到原文。",
+                "When the translation failed, the fallback ran.",
+                "如果翻译失败，请重试。",
+                "Translation failed for many students, so the course was revised.",
+                "",
+                undefined,
+            ]) {
+                expect(isFailedTranslation(text)).toBe(false)
+            }
+        })
+    })
+
+    describe("baseUrl", () => {
+        it("accepts a trailing slash", async () => {
+            ;(global.fetch as jest.Mock).mockResolvedValue({
+                ok: true,
+                text: async () => JSON.stringify({ data: [{ id: "model-1" }] }),
+            })
+
+            await listModels({ ...mockConfig, baseUrl: "https://api.example.com/v1/" })
+
+            // Used to request ".../v1//models", which servers answer with 404.
+            expect((global.fetch as jest.Mock).mock.calls[0][0]).toBe(
+                "https://api.example.com/v1/models"
+            )
         })
     })
 })

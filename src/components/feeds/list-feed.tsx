@@ -68,12 +68,13 @@ class ListFeed extends React.Component<FeedProps> {
                     direction={FocusZoneDirection.vertical}
                     className={this.getClassName()}
                     shouldReceiveFocus={this.canFocusChild}
-                    data-is-scrollable
-                >
+                    data-is-scrollable>
                     <List
                         className={AnimationClassNames.slideUpIn10}
                         items={this.props.items}
                         onRenderCell={this.onRenderItem}
+                        renderedWindowsAhead={1}
+                        renderedWindowsBehind={1}
                         ignoreScrollingState
                         usePageCache
                     />

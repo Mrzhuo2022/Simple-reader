@@ -110,7 +110,7 @@ export const feverServiceHooks: ServiceHooks = {
 
     fetchItems: () => async (_, getState) => {
         const state = getState()
-        const configs = state.service as FeverConfigs
+        const configs = { ...(state.service as FeverConfigs) }
         const items = []
         configs.lastId = configs.lastId || 0
         let min = configs.useInt32 ? 2147483647 : Number.MAX_SAFE_INTEGER

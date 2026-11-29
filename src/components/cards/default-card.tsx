@@ -30,14 +30,25 @@ const DefaultCard: React.FunctionComponent<CardProps> = props => {
             className={className(props, thumbVisible)}
             {...bindEventsToProps(props)}
             data-iid={props.item._id}
-            data-is-focusable
-        >
+            data-is-focusable>
             {hasThumb ? (
-                <img className="bg" src={props.item.thumb} onError={onThumbError} />
+                <img
+                    className="bg"
+                    src={props.item.thumb}
+                    loading="lazy"
+                    decoding="async"
+                    onError={onThumbError}
+                />
             ) : null}
             <div className="bg"></div>
             {hasThumb ? (
-                <img className="head" src={props.item.thumb} onError={onThumbError} />
+                <img
+                    className="head"
+                    src={props.item.thumb}
+                    loading="lazy"
+                    decoding="async"
+                    onError={onThumbError}
+                />
             ) : null}
             <CardInfo source={props.source} item={props.item} />
             <h3 className="title">
