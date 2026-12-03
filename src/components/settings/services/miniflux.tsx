@@ -37,7 +37,7 @@ class MinifluxConfigsTab extends React.Component<ServiceConfigsTabProps, Miniflu
         this.state = {
             existing: configs.type === SyncService.Miniflux,
             endpoint: configs.endpoint || "",
-            apiKeyAuth: true,
+            apiKeyAuth: configs.apiKeyAuth ?? true,
             username: "",
             password: "",
             apiKey: "",
@@ -82,15 +82,17 @@ class MinifluxConfigsTab extends React.Component<ServiceConfigsTabProps, Miniflu
     }
 
     checkNotEmpty = (v: string) => {
-        return !this.state.existing && v.length == 0 ? intl.get("emptyField") : ""
+        return (!this.state.existing || this.props.configs.needsAuthentication) && !v.length
+            ? intl.get("emptyField")
+            : ""
     }
 
     validateForm = () => {
         return (
             urlTest(this.state.endpoint.trim()) &&
-            (this.state.existing ||
-                this.state.apiKey ||
-                (this.state.username && this.state.password))
+            ((this.state.existing && !this.props.configs.needsAuthentication) ||
+                (this.state.apiKeyAuth ? this.state.apiKey :
+                    this.state.username && this.state.password))
         )
     }
 
@@ -104,13 +106,15 @@ class MinifluxConfigsTab extends React.Component<ServiceConfigsTabProps, Miniflu
                 fetchLimit: this.state.fetchLimit,
             } as MinifluxConfigs
 
-            if (this.state.apiKey || this.state.password)
+            if (this.state.apiKey || this.state.password) {
+                configs.apiKeyAuth = this.state.apiKeyAuth
                 configs.authKey = this.state.apiKeyAuth
                     ? this.state.apiKey
                     : Buffer.from(
                           this.state.username + ":" + this.state.password,
                           "binary"
                       ).toString("base64")
+            }
         } else {
             configs = {
                 type: SyncService.Miniflux,
@@ -219,7 +223,6 @@ class MinifluxConfigsTab extends React.Component<ServiceConfigsTabProps, Miniflu
                             </Stack.Item>
                             <Stack.Item grow>
                                 <TextField
-                                    disabled={this.state.existing}
                                     onGetErrorMessage={this.checkNotEmpty}
                                     validateOnLoad={false}
                                     name="username"

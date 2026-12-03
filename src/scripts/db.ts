@@ -3,7 +3,7 @@ import lf from "lovefield"
 import { RSSSource } from "./models/source"
 import { RSSItem } from "./models/item"
 
-const sdbSchema = lf.schema.create("sourcesDB", 4)
+const sdbSchema = lf.schema.create("sourcesDB", 5)
 sdbSchema
     .createTable("sources")
     .addColumn("sid", lf.Type.INTEGER)
@@ -19,10 +19,11 @@ sdbSchema
     .addColumn("textDir", lf.Type.NUMBER)
     .addColumn("hidden", lf.Type.BOOLEAN)
     .addColumn("image", lf.Type.STRING)
-    .addNullable(["iconurl", "serviceRef", "rules", "image"])
+    .addColumn("fetchHealth", lf.Type.OBJECT)
+    .addNullable(["iconurl", "serviceRef", "rules", "image", "fetchHealth"])
     .addIndex("idxURL", ["url"], true)
 
-const idbSchema = lf.schema.create("itemsDB", 7)
+const idbSchema = lf.schema.create("itemsDB", 8)
 idbSchema
     .createTable("items")
     .addColumn("_id", lf.Type.INTEGER)
@@ -46,6 +47,9 @@ idbSchema
     .addColumn("autoFullText", lf.Type.BOOLEAN)
     .addColumn("serviceRef", lf.Type.STRING)
     .addColumn("enclosure", lf.Type.OBJECT)
+    .addColumn("readLaterAt", lf.Type.DATE_TIME)
+    .addColumn("readingProgress", lf.Type.NUMBER)
+    .addColumn("fullReadingProgress", lf.Type.NUMBER)
     .addNullable([
         "guid",
         "thumb",
@@ -55,11 +59,15 @@ idbSchema
         "autoSummarize",
         "autoFullText",
         "enclosure",
+        "readLaterAt",
+        "readingProgress",
+        "fullReadingProgress",
     ])
     .addIndex("idxDate", ["date"], false, lf.Order.DESC)
     .addIndex("idxService", ["serviceRef"], false)
     .addIndex("idxSource", ["source"], false)
     .addIndex("idxGuid", ["guid"], false)
+    .addIndex("idxReadLater", ["readLaterAt"], false, lf.Order.DESC)
 
 export let sourcesDB: lf.Database
 export let sources: lf.schema.Table
@@ -79,6 +87,7 @@ async function onUpgradeSourceDB(rawDb: lf.raw.BackStore) {
         // sources get null and are populated on the next metadata fetch.
         await rawDb.addTableColumn("sources", "image", null)
     }
+    if (version < 5) await rawDb.addTableColumn("sources", "fetchHealth", null)
 }
 
 async function onUpgradeItemDB(rawDb: lf.raw.BackStore) {
@@ -106,6 +115,11 @@ async function onUpgradeItemDB(rawDb: lf.raw.BackStore) {
         await rawDb.addTableColumn("items", "guid", null)
     }
     // v7 changes only the index definitions, which Lovefield rebuilds from the rows.
+    if (version < 8) {
+        await rawDb.addTableColumn("items", "readLaterAt", null)
+        await rawDb.addTableColumn("items", "readingProgress", null)
+        await rawDb.addTableColumn("items", "fullReadingProgress", null)
+    }
 }
 
 export async function init() {
@@ -174,6 +188,7 @@ async function migrateNeDB() {
             doc.starred = Boolean(doc.starred)
             doc.hidden = Boolean(doc.hidden)
             doc.notify = Boolean(doc.notify)
+            doc.readLaterAt = null
             return items.createRow(doc)
         })
         await Promise.all([

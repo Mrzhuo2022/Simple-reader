@@ -6,6 +6,7 @@ import {
     markUnread,
     markRead,
     toggleStarred,
+    toggleReadLater,
     toggleHidden,
     itemShortcuts,
 } from "../scripts/models/item"
@@ -40,6 +41,10 @@ const mapDispatchToProps = (dispatch: AppDispatch) => {
         toggleHasRead: (item: RSSItem) =>
             dispatch(item.hasRead ? markUnread(item) : markRead(item)),
         toggleStarred: (item: RSSItem) => dispatch(toggleStarred(item)),
+        toggleReadLater: (item: RSSItem) => {
+            void dispatch(toggleReadLater(item))
+                .catch(error => window.utils.showErrorBox(String(error), ""))
+        },
         toggleHidden: (item: RSSItem) => {
             if (!item.hidden) dispatch(dismissItem())
             if (!item.hasRead && !item.hidden) dispatch(markRead(item))
@@ -55,5 +60,7 @@ const mapDispatchToProps = (dispatch: AppDispatch) => {
     }
 }
 
-const ArticleContainer = connect(makeMapStateToProps, mapDispatchToProps)(Article)
+const ArticleContainer = connect(makeMapStateToProps, mapDispatchToProps, null, {
+    forwardRef: true,
+})(Article)
 export default ArticleContainer

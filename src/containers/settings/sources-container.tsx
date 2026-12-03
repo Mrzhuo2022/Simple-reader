@@ -21,6 +21,7 @@ import {
     removeSourceFromGroup,
 } from "../../scripts/models/group"
 import { AppDispatch, validateFavicon } from "../../scripts/utils"
+import { fetchItems } from "../../scripts/models/item"
 import { saveSettings, toggleSettings } from "../../scripts/models/app"
 import { SyncService } from "../../schema-types"
 
@@ -28,14 +29,16 @@ const getSources = (state: RootState) => state.sources
 const getServiceOn = (state: RootState) => state.service.type !== SyncService.None
 const getSIDs = (state: RootState) => state.app.settings.sids
 const getGroups = (state: RootState) => state.groups
+const getFetchBusy = (state: RootState) => state.app.fetchingItems || state.app.syncing
 
 const mapStateToProps = createSelector(
-    [getSources, getServiceOn, getSIDs, getGroups],
-    (sources, serviceOn, sids, groups) => ({
+    [getSources, getServiceOn, getSIDs, getGroups, getFetchBusy],
+    (sources, serviceOn, sids, groups, fetchBusy) => ({
         sources: sources,
         serviceOn: serviceOn,
         sids: sids,
         groups: groups.map((g, i) => ({ ...g, index: i })),
+        fetchBusy,
     })
 )
 
@@ -44,6 +47,7 @@ const mapDispatchToProps = (dispatch: AppDispatch) => {
         acknowledgeSIDs: () => dispatch(toggleSettings(true)),
         addSource: (url: string, name?: string, options?: AddSourceOptions) =>
             dispatch(addSource(url, name ?? null, false, options)),
+        retrySource: (sid: number) => dispatch(fetchItems(false, [sid])),
         updateSourceName: (source: RSSSource, name: string) => {
             dispatch(updateSource({ ...source, name: name } as RSSSource))
         },

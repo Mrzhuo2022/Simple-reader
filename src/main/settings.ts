@@ -14,6 +14,7 @@ import {
 } from "../schema-types"
 import { ipcMain, session, nativeTheme, app, safeStorage } from "electron"
 import { WindowManager } from "./window"
+import { createBackupSettings } from "./backup-settings"
 
 export const store = new Store<SchemaTypes>()
 
@@ -165,19 +166,7 @@ ipcMain.handle("set-font", (_, font: string) => {
     store.set(FONT_STORE_KEY, font)
 })
 
-ipcMain.handle("get-all-settings", () => {
-    const output: Record<string, unknown> = {}
-    for (const [key, value] of store) {
-        if (key === AI_CONFIGS_STORE_KEY) {
-            // Export the decrypted configs: backups must stay portable, and
-            // an exported ciphertext would be re-encrypted on import.
-            output[key] = getAIConfigs()
-        } else {
-            output[key] = value
-        }
-    }
-    return output
-})
+ipcMain.handle("get-all-settings", () => createBackupSettings(store.store))
 
 const FETCH_INTEVAL_STORE_KEY = "fetchInterval"
 function getFetchInterval() {

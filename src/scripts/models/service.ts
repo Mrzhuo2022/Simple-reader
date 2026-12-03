@@ -54,7 +54,8 @@ export function getServiceHooksFromType(type: SyncService): ServiceHooks {
 
 export function getServiceHooks(): AppThunk<ServiceHooks> {
     return (_, getState) => {
-        return getServiceHooksFromType(getState().service.type)
+        const { type, needsAuthentication } = getState().service
+        return needsAuthentication ? {} : getServiceHooksFromType(type)
     }
 }
 
@@ -250,7 +251,7 @@ function fetchItems(
 export function importGroups(): AppThunk<Promise<void>> {
     return async (dispatch, getState) => {
         const configs = getState().service
-        if (configs.type !== SyncService.None) {
+        if (configs.type !== SyncService.None && !configs.needsAuthentication) {
             dispatch(saveSettings())
             dispatch(saveServiceConfigs({ ...configs, importGroups: true }))
             await dispatch(syncWithService())

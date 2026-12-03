@@ -1,7 +1,7 @@
 import * as React from "react"
 import intl from "react-intl-universal"
 import { ServiceConfigs, SyncService } from "../../schema-types"
-import { Stack, Icon, Link, Dropdown, IDropdownOption } from "@fluentui/react"
+import { Stack, Icon, Link, Dropdown, IDropdownOption, MessageBar, MessageBarType } from "@fluentui/react"
 import FeverConfigsTab from "./services/fever"
 import FeedbinConfigsTab from "./services/feedbin"
 import GReaderConfigsTab from "./services/greader"
@@ -78,6 +78,9 @@ export class ServiceTab extends React.Component<ServiceTabProps, ServiceTabState
 
     render = () => (
         <div className="tab-body">
+            {this.props.configs.needsAuthentication && (
+                <MessageBar messageBarType={MessageBarType.warning}>{intl.get("service.backupSignIn")}</MessageBar>
+            )}
             {this.state.type === SyncService.None ? (
                 <Stack horizontalAlign="center" style={{ marginTop: 64 }}>
                     <Stack className="settings-rules-icons" horizontal tokens={{ childrenGap: 12 }}>

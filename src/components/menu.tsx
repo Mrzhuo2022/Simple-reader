@@ -4,7 +4,7 @@ import { Icon } from "@fluentui/react/lib/Icon"
 import { Nav, INavLink, INavLinkGroup } from "@fluentui/react/lib/Nav"
 import { SourceGroup } from "../schema-types"
 import { SourceState, RSSSource } from "../scripts/models/source"
-import { ALL, STARRED } from "../scripts/models/feed"
+import { ALL, STARRED, READ_LATER } from "../scripts/models/feed"
 import { AnimationClassNames, Stack, FocusZone } from "@fluentui/react"
 
 export type MenuProps = {
@@ -18,6 +18,7 @@ export type MenuProps = {
     toggleMenu: () => void
     allArticles: (init?: boolean) => void
     selectStarred: () => void
+    selectReadLater: () => void
     selectSourceGroup: (group: SourceGroup, menuKey: string) => void
     selectSource: (source: RSSSource) => void
     groupContextMenu: (sids: number[], event: React.MouseEvent) => void
@@ -49,6 +50,14 @@ export class Menu extends React.Component<MenuProps> {
                     key: STARRED,
                     icon: "FavoriteStar",
                     onClick: this.props.selectStarred,
+                    url: null,
+                },
+                {
+                    name: intl.get("menu.readLater"),
+                    ariaLabel: intl.get("menu.readLater"),
+                    key: READ_LATER,
+                    icon: "Clock",
+                    onClick: this.props.selectReadLater,
                     url: null,
                 },
                 {
@@ -129,7 +138,7 @@ export class Menu extends React.Component<MenuProps> {
     }
 
     _onRenderLink = (link: INavLink): JSX.Element => {
-        const count = link.ariaLabel.split(" ").pop()
+        const count = link.ariaLabel?.slice(link.name.length).trim()
         return (
             <Stack
                 className="link-stack"
@@ -138,7 +147,7 @@ export class Menu extends React.Component<MenuProps> {
                 onContextMenu={event => this.onContext(link, event)}
             >
                 <div className="link-text">{link.name}</div>
-                {count && count !== "0" && count !== link.name && (
+                {count && count !== "0" && (
                     <div className="unread-count">{count}</div>
                 )}
             </Stack>

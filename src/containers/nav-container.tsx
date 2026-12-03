@@ -12,6 +12,7 @@ import {
 import { toggleSearch } from "../scripts/models/page"
 import { ViewType } from "../schema-types"
 import Nav from "../components/nav"
+import { READ_LATER } from "../scripts/models/feed"
 
 const getState = (state: RootState) => state.app
 const getItemShown = (state: RootState) =>
@@ -29,7 +30,9 @@ const mapDispatchToProps = dispatch => ({
     views: () => dispatch(openViewMenu()),
     settings: () => dispatch(toggleSettings()),
     search: () => dispatch(toggleSearch()),
-    markAllRead: () => dispatch(openMarkAllMenu()),
+    markAllRead: () => dispatch((dispatch, getState: () => RootState) => {
+        if (getState().page.feedId !== READ_LATER) dispatch(openMarkAllMenu())
+    }),
 })
 
 const NavContainer = connect(mapStateToProps, mapDispatchToProps)(Nav)

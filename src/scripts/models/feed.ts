@@ -8,7 +8,7 @@ import {
     UNHIDE_SOURCE,
     HIDE_SOURCE,
 } from "./source"
-import { ItemActionTypes, FETCH_ITEMS, RSSItem, TOGGLE_HIDDEN, applyItemReduction } from "./item"
+import { ItemActionTypes, FETCH_ITEMS, RSSItem, TOGGLE_HIDDEN, SET_READ_LATER, applyItemReduction } from "./item"
 import { ActionStatus, AppThunk, mergeSortedArrays } from "../utils"
 import { PageActionTypes, SELECT_PAGE, PageType, APPLY_FILTER } from "./page"
 import { pruneItemCache } from "./app"
@@ -103,6 +103,14 @@ export class FeedFilter {
 export const ALL = "ALL"
 export const SOURCE = "SOURCE"
 export const STARRED = "STARRED"
+export const READ_LATER = "READ_LATER"
+
+export function readLaterFilter(filter: FeedFilter) {
+    return {
+        ...filter,
+        type: filter.type | FilterType.Default | FilterType.ShowHidden,
+    }
+}
 
 const LOAD_QUANTITY = 50
 const RECENT_SEARCH_LIMIT = 768
@@ -110,6 +118,8 @@ type ArticlePosition = Pick<RSSItem, "date" | "_id">
 const compareDates = (a: ArticlePosition, b: ArticlePosition) => b.date.getTime() - a.date.getTime()
 const compareArticles = (a: ArticlePosition, b: ArticlePosition) =>
     compareDates(a, b) || b._id - a._id
+const compareReadLater = (a: RSSItem, b: RSSItem) =>
+    b.readLaterAt.getTime() - a.readLaterAt.getTime() || b._id - a._id
 
 export class RSSFeed {
     _id: string
@@ -130,6 +140,17 @@ export class RSSFeed {
     }
 
     static async loadFeed(feed: RSSFeed, skip = 0): Promise<RSSItem[]> {
+        if (feed._id === READ_LATER) {
+            return (await db.itemsDB.select()
+                .from(db.items)
+                .where(lf.op.and(db.items.readLaterAt.isNotNull(),
+                    ...FeedFilter.toPredicates(readLaterFilter(feed.filter))))
+                .orderBy(db.items.readLaterAt, lf.Order.DESC)
+                .orderBy(db.items._id, lf.Order.DESC)
+                .skip(skip)
+                .limit(LOAD_QUANTITY)
+                .exec()) as RSSItem[]
+        }
         if (feed.sids.length === 0) return []
         const end = skip + LOAD_QUANTITY
         if (feed.filter.search && end <= RECENT_SEARCH_LIMIT) {
@@ -231,7 +252,7 @@ export function dismissItems(): AppThunk {
         const fid = state.page.feedId
         const feed = state.feeds[fid]
         if (!feed?.loaded) return
-        const matches = FeedFilter.matcher(feed.filter)
+        const matches = FeedFilter.matcher(fid === READ_LATER ? readLaterFilter(feed.filter) : feed.filter)
         const iids = new Set<number>()
         for (const iid of feed.iids) {
             const item = state.items[iid]
@@ -336,7 +357,7 @@ export function loadMore(feed: RSSFeed): AppThunk<Promise<void>> {
         ) {
             dispatch(loadMoreRequest(feed))
             const state = getState()
-            const matches = FeedFilter.matcher(feed.filter)
+            const matches = FeedFilter.matcher(feed._id === READ_LATER ? readLaterFilter(feed.filter) : feed.filter)
             const skipNum = feed.iids.filter(i => matches(state.items[i])).length
             return RSSFeed.loadFeed(feed, skipNum)
                 .then(items => {
@@ -515,7 +536,7 @@ export function feedReducer(
         case TOGGLE_HIDDEN: {
             const nextItem = applyItemReduction(action.item, action.type)
             const filteredFeeds = Object.values(state).filter(
-                feed => feed.loaded && !FeedFilter.testItem(feed.filter, nextItem)
+                feed => feed._id !== READ_LATER && feed.loaded && !FeedFilter.testItem(feed.filter, nextItem)
             )
             if (filteredFeeds.length > 0) {
                 const nextState = { ...state }
@@ -530,8 +551,32 @@ export function feedReducer(
                 return state
             }
         }
+        case SET_READ_LATER: {
+            const queue = state[READ_LATER]
+            if (!queue) return state
+            const item = action.item
+            const iids = queue.iids.filter(id => id !== item._id)
+            if (queue.loaded && item.readLaterAt &&
+                FeedFilter.testItem(readLaterFilter(queue.filter), item)) {
+                const index = iids.findIndex(id => compareReadLater(item, action.itemState[id]) < 0)
+                if (index >= 0) iids.splice(index, 0, item._id)
+                else if (queue.allLoaded) iids.push(item._id)
+            }
+            return {
+                ...state,
+                [READ_LATER]: {
+                    ...queue,
+                    // Invalidate requests using an offset from before the queue changed.
+                    sids: [],
+                    loading: false,
+                    iids,
+                },
+            }
+        }
         case SELECT_PAGE:
             switch (action.pageType) {
+                case PageType.ReadLater:
+                    return { ...state, [READ_LATER]: new RSSFeed(READ_LATER, [], action.filter) }
                 case PageType.Sources:
                     return {
                         ...state,

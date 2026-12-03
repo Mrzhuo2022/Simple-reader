@@ -19,7 +19,7 @@ const mapStateToProps = createSelector([getService], service => ({
 }))
 
 const mapDispatchToProps = (dispatch: AppDispatch) => ({
-    save: (configs: ServiceConfigs) => dispatch(saveServiceConfigs(configs)),
+    save: (configs: ServiceConfigs) => dispatch(saveServiceConfigs({ ...configs, needsAuthentication: false })),
     remove: () => dispatch(removeService()),
     blockActions: () => dispatch(saveSettings()),
     sync: () => dispatch(syncWithService()),

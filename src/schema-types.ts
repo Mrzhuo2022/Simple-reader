@@ -65,6 +65,7 @@ export enum SyncService {
 export interface ServiceConfigs {
     type: SyncService
     importGroups?: boolean
+    needsAuthentication?: boolean
 }
 
 export enum WindowStateListenerType {

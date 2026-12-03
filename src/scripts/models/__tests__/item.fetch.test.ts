@@ -11,7 +11,7 @@ jest.mock("../../db", () => {
         __esModule: true,
         items: { createRow: (row: unknown) => row },
         itemsDB: { insert: () => ({ into: () => ({ values: () => query([]) }) }) },
-        sources: { sid: column, url: column, lastFetched: {}, image: {} },
+        sources: { sid: column, url: column, lastFetched: {}, image: {}, fetchHealth: {} },
         sourcesDB: {
             update,
             createTransaction: () => ({ exec: recordFetches }),
@@ -30,7 +30,7 @@ import { rootReducer } from "../../reducer"
 import { fetchItems, RSSItem, MARK_READ } from "../item"
 import { DELETE_SOURCE, INIT_SOURCES, RSSSource, UPDATE_SOURCE } from "../source"
 import { LOAD_MORE } from "../feed"
-import { ActionStatus, parseRSS } from "../../utils"
+import { ActionStatus, FeedFetchError, parseRSS } from "../../utils"
 
 const mockParseRSS = parseRSS as jest.Mock
 const flushPromises = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -195,7 +195,9 @@ describe("fetchItems — what happens to a source while its request is in flight
             peak = Math.max(peak, ++active)
             await flushPromises()
             active--
-            if (url.endsWith("feed22.xml")) throw new Error("Unavailable")
+            if (url.endsWith("feed22.xml")) {
+                throw new FeedFetchError("503", { kind: "http", status: 503 })
+            }
             return { items: [] }
         })
 
@@ -204,9 +206,20 @@ describe("fetchItems — what happens to a source while its request is in flight
             expect(mockParseRSS).toHaveBeenCalledTimes(36)
             expect(peak).toBe(12)
             expect(recordFetches).toHaveBeenCalledTimes(1)
-            expect(recordFetches.mock.calls[0][0]).toHaveLength(35)
-            expect(store.getState().sources[22].lastFetched.getTime()).toBe(0)
+            expect(recordFetches.mock.calls[0][0]).toHaveLength(36)
+            const failed = store.getState().sources[22]
+            expect(failed.lastFetched.getTime()).toBe(0)
+            expect(failed.fetchHealth).toMatchObject({
+                failures: 1,
+                failure: { kind: "http", status: 503 },
+            })
             expect(store.getState().sources[35].lastFetched.getTime()).toBeGreaterThan(0)
+            store.dispatch({ type: UPDATE_SOURCE, source: { ...failed, fetchFrequency: 60 } })
+            mockParseRSS.mockResolvedValue({ items: [] }).mockClear()
+            await store.dispatch(fetchItems(false, [22]))
+            expect(mockParseRSS.mock.calls.map(([url]) => url)).toEqual([failed.url])
+            expect(store.getState().sources[22].fetchHealth.failures).toBe(0)
+            expect(store.getState().sources[22].lastFetched.getTime()).toBeGreaterThan(0)
         } finally {
             warn.mockRestore()
         }

@@ -19,6 +19,7 @@ import {
     Toggle,
     SearchBox,
     IconButton,
+    Checkbox,
 } from "@fluentui/react"
 import {
     SourceState,
@@ -27,7 +28,7 @@ import {
     AddSourceOptions,
 } from "../../scripts/models/source"
 import { SourceGroup } from "../../schema-types"
-import { urlTest } from "../../scripts/utils"
+import { discoverFeeds, previewFeed, urlTest, type FeedCandidate } from "../../scripts/utils"
 import DangerButton from "../utils/danger-button"
 import SourceIcon from "../utils/source-icon"
 import Time from "../utils/time"
@@ -37,6 +38,8 @@ type SourcesTabProps = {
     serviceOn: boolean
     sids: number[]
     groups: SourceGroup[]
+    fetchBusy: boolean
+    retrySource: (sid: number) => Promise<void>
     acknowledgeSIDs: () => void
     addSource: (url: string, name?: string, options?: AddSourceOptions) => Promise<number>
     updateSourceName: (source: RSSSource, name: string) => void
@@ -63,7 +66,12 @@ interface SourcesTabState {
     newSourceOpenTarget: string
     newSourceIcon: string
     sourceEditOption: string
-    showNewSourceOptions: boolean
+    feedCandidates: FeedCandidate[]
+    feedPreview: FeedCandidate | null
+    selectedFeed: string | null
+    discovering: boolean
+    addingSource: boolean
+    failedOnly: boolean
     searchQuery: string
     listCollapsed: boolean
     message: { type: MessageBarType; text: string } | null
@@ -77,8 +85,16 @@ enum EditDropdownKeys {
     Url = "u",
 }
 
+const healthLabels = {
+    network: "sources.healthNetwork",
+    parse: "sources.healthParse",
+    unknown: "sources.healthUnknown",
+}
+
 class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
     selection: Selection
+    private discoveryRequest: AbortController | null = null
+    private unmounted = false
     // Ref to the edit panel wrapper so we can scroll it into view when a source
     // is selected — without it the panel sits below the whole list and the user
     // has to scroll down manually to reach it.
@@ -96,7 +112,12 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
             newSourceOpenTarget: String(SourceOpenTarget.Local),
             newSourceIcon: "",
             sourceEditOption: EditDropdownKeys.Name,
-            showNewSourceOptions: false,
+            feedCandidates: [],
+            feedPreview: null,
+            selectedFeed: null,
+            discovering: false,
+            addingSource: false,
+            failedOnly: false,
             searchQuery: "",
             listCollapsed: false,
             message: null,
@@ -144,6 +165,8 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
     }
 
     componentWillUnmount = () => {
+        this.unmounted = true
+        this.discoveryRequest?.abort()
         // Cancel the pending auto-dismiss timer so it doesn't try to setState
         // on an unmounted component (e.g. when the settings panel closes while
         // a success message is still showing).
@@ -220,7 +243,48 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
                 </span>
             ),
         },
+        {
+            key: "health",
+            name: intl.get("sources.health"),
+            minWidth: 128,
+            onRender: this.renderHealth,
+        },
     ]
+
+    private renderHealth = (source: RSSSource) => {
+        const health = source.fetchHealth
+        if (source.serviceRef) return intl.get("sources.healthManaged")
+        if (!health) return intl.get("sources.healthUnchecked")
+        const failure = health.failure
+        const status = failure?.kind === "http"
+            ? `HTTP ${failure.status}`
+            : intl.get(failure ? healthLabels[failure.kind] : "sources.healthOk")
+        return (
+            <Stack horizontal verticalAlign="center" tokens={{ childrenGap: 4 }}>
+                <span title={intl.get("sources.healthDetails", {
+                    checked: new Date(health.checkedAt).toLocaleString(),
+                    count: health.failures,
+                })}>
+                    {status}
+                </span>
+                {health.failures > 0 && (
+                    <IconButton
+                        iconProps={{ iconName: "Refresh" }}
+                        title={intl.get("sources.retry")}
+                        ariaLabel={intl.get("sources.retrySource", { name: source.name })}
+                        disabled={this.props.fetchBusy}
+                        styles={{ root: { width: 24, height: 22 } }}
+                        onClick={event => {
+                            event.stopPropagation()
+                            void this.props.retrySource(source.sid).catch(error =>
+                                this.showMessage(MessageBarType.error, String(error))
+                            )
+                        }}
+                    />
+                )}
+            </Stack>
+        )
+    }
 
     sourceEditOptions = (): IDropdownOption[] => [
         { key: EditDropdownKeys.Name, text: intl.get("name") },
@@ -249,9 +313,9 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
     private filteredSources = (): RSSSource[] => {
         const all = Object.values(this.props.sources)
         const q = this.state.searchQuery.trim().toLowerCase()
-        if (!q) return all
         return all.filter(
-            s => s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q)
+            s => (!this.state.failedOnly || (!s.serviceRef && s.fetchHealth?.failures > 0)) &&
+                (!q || s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q))
         )
     }
 
@@ -348,11 +412,20 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
         const { name, value } = event.target
         switch (name) {
             case "newUrl":
-                this.setState({ newUrl: value })
+                this.discoveryRequest?.abort()
+                this.discoveryRequest = null
+                this.setState({
+                    newUrl: value,
+                    feedCandidates: [],
+                    feedPreview: null,
+                    selectedFeed: null,
+                    discovering: false,
+                    newSourceAddName: "",
+                    message: null,
+                })
                 break
             case "newSourceUrl":
                 this.setState({ newSourceUrl: value })
-                break
                 break
             case "newSourceAddName":
                 this.setState({ newSourceAddName: value })
@@ -366,29 +439,68 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
         }
     }
 
+    private runDiscovery = async (load: (signal: AbortSignal) => Promise<void>) => {
+        this.discoveryRequest?.abort()
+        const request = new AbortController()
+        this.discoveryRequest = request
+        this.setState({ discovering: true, message: null })
+        try {
+            await load(request.signal)
+        } catch (error) {
+            if (!request.signal.aborted) {
+                this.setState({
+                    message: {
+                        type: MessageBarType.error,
+                        text: error instanceof Error ? error.message : intl.get("sources.discoveryFailed"),
+                    },
+                })
+            }
+        } finally {
+            if (!request.signal.aborted) {
+                this.discoveryRequest = null
+                this.setState({ discovering: false })
+            }
+        }
+    }
+
+    private selectFeed = (url: string) => {
+        const candidate = this.state.feedCandidates.find(feed => feed.url === url)
+        if (!candidate) return
+        this.setState({ selectedFeed: url, feedPreview: null })
+        void this.runDiscovery(async signal => {
+            const preview = candidate.articles ? candidate : await previewFeed(candidate, signal)
+            if (!signal.aborted) {
+                this.setState({
+                    feedPreview: preview,
+                    newSourceAddName: preview.title || candidate.title,
+                })
+            }
+        })
+    }
+
     addSource = async (event: React.FormEvent) => {
         event.preventDefault()
         const trimmed = this.state.newUrl.trim()
-        if (!urlTest(trimmed)) return
-
-        if (!this.state.showNewSourceOptions) {
-            this.setState({ showNewSourceOptions: true })
-            if (!this.state.newSourceAddName || this.state.newSourceAddName.trim().length === 0) {
-                const tempSource = new RSSSource(trimmed)
-                RSSSource.fetchMetaData(tempSource)
-                    .then(() => {
-                        if (
-                            this.state.showNewSourceOptions &&
-                            (!this.state.newSourceAddName ||
-                                this.state.newSourceAddName.trim().length === 0)
-                        ) {
-                            this.setState({
-                                newSourceAddName: tempSource.name,
-                            })
-                        }
-                    })
-                    .catch(() => {})
+        if (!urlTest(trimmed) || this.state.discovering || this.state.addingSource) return
+        const preview = this.state.feedPreview
+        if (!preview) {
+            if (this.state.selectedFeed) {
+                this.selectFeed(this.state.selectedFeed)
+                return
             }
+            if (this.state.feedCandidates.length) return
+            await this.runDiscovery(async signal => {
+                const candidates = await discoverFeeds(trimmed, signal)
+                if (signal.aborted) return
+                if (!candidates.length) throw new Error(intl.get("sources.noFeeds"))
+                const direct = candidates[0].articles ? candidates[0] : null
+                this.setState({
+                    feedCandidates: candidates,
+                    feedPreview: direct,
+                    selectedFeed: direct?.url ?? null,
+                    newSourceAddName: direct?.title ?? "",
+                })
+            })
             return
         }
         const options: AddSourceOptions = {}
@@ -415,22 +527,28 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
         // reporting success. The thunk reports a failure itself (error box);
         // the form then keeps what was typed, so it can be corrected and
         // submitted again.
+        this.setState({ addingSource: true })
         try {
             await this.props.addSource(
-                trimmed,
+                preview.url,
                 name.length > 0 ? name : undefined,
                 Object.keys(options).length > 0 ? options : undefined
             )
         } catch {
             return
+        } finally {
+            if (!this.unmounted) this.setState({ addingSource: false })
         }
+        if (this.unmounted) return
         this.setState({
             newUrl: "",
             newSourceAddName: "",
             newSourceGroupKey: "none",
             newSourceFetchFrequency: "0",
             newSourceOpenTarget: String(SourceOpenTarget.Local),
-            showNewSourceOptions: false,
+            feedCandidates: [],
+            feedPreview: null,
+            selectedFeed: null,
         })
         this.showMessage(MessageBarType.success, intl.get("sources.addSuccess"))
     }
@@ -560,7 +678,7 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
 
             <form onSubmit={this.addSource}>
                 <Label htmlFor="newUrl">
-                    {this.state.showNewSourceOptions
+                    {this.state.feedPreview
                         ? intl.get("sources.addStep2")
                         : intl.get("sources.add")}
                 </Label>
@@ -579,6 +697,7 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
                             validateOnLoad={false}
                             placeholder={intl.get("sources.inputUrl")}
                             value={this.state.newUrl}
+                            disabled={this.state.addingSource}
                             id="newUrl"
                             name="newUrl"
                             onChange={this.handleInputChange}
@@ -586,17 +705,41 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
                     </Stack.Item>
                     <Stack.Item>
                         <PrimaryButton
-                            disabled={!urlTest(this.state.newUrl.trim())}
+                            disabled={!urlTest(this.state.newUrl.trim()) || this.state.discovering ||
+                                this.state.addingSource ||
+                                (this.state.feedCandidates.length > 0 && !this.state.selectedFeed)}
                             type="submit"
                             text={
-                                this.state.showNewSourceOptions
-                                    ? intl.get("confirm")
-                                    : intl.get("add")
+                                this.state.discovering ? intl.get("sources.discovering") :
+                                    this.state.feedPreview ? intl.get("add") :
+                                    this.state.selectedFeed ? intl.get("sources.retry") : intl.get("sources.discover")
                             }
                         />
                     </Stack.Item>
                 </Stack>
-                {this.state.showNewSourceOptions && (
+                {this.state.feedCandidates.length > 0 && !this.state.feedCandidates[0].articles && (
+                    <Dropdown
+                        label={intl.get("sources.chooseFeed")}
+                        options={this.state.feedCandidates.map(feed => ({
+                            key: feed.url,
+                            text: feed.title ? `${feed.title} · ${feed.url}` : feed.url,
+                        }))}
+                        selectedKey={this.state.selectedFeed}
+                        disabled={this.state.addingSource}
+                        onChange={(_, option) => this.selectFeed(String(option.key))}
+                    />
+                )}
+                {this.state.feedPreview && (
+                    <div>
+                        <Label>{intl.get("sources.preview")}</Label>
+                        {this.state.feedPreview.articles.length > 0 ? (
+                            <ul style={{ margin: "0 0 8px", paddingInlineStart: 22 }}>
+                                {this.state.feedPreview.articles.map((title, index) => <li key={index}>{title}</li>)}
+                            </ul>
+                        ) : intl.get("sources.previewEmpty")}
+                    </div>
+                )}
+                {this.state.feedPreview && (
                     <>
                         <Stack styles={{ root: { marginTop: 8 } }}>
                             <Stack.Item grow>
@@ -669,6 +812,12 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
 
             {!this.state.listCollapsed && (
                 <>
+                    <Checkbox
+                        label={intl.get("sources.failedOnly")}
+                        checked={this.state.failedOnly}
+                        onChange={(_, failedOnly) => this.setState({ failedOnly })}
+                        styles={{ root: { margin: "8px 0" } }}
+                    />
                     <DetailsList
                         compact={Object.keys(this.props.sources).length >= 15}
                         items={filtered}
@@ -678,7 +827,7 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
                         selection={this.selection}
                         selectionMode={SelectionMode.multiple}
                     />
-                    {this.state.searchQuery && filtered.length === 0 && (
+                    {(this.state.searchQuery || this.state.failedOnly) && filtered.length === 0 && (
                         <div
                             className="empty"
                             style={{
@@ -687,7 +836,7 @@ class SourcesTab extends React.Component<SourcesTabProps, SourcesTabState> {
                                 color: "var(--gray)",
                             }}
                         >
-                            {intl.get("sources.noMatch")}
+                            {intl.get(this.state.failedOnly && !this.state.searchQuery ? "sources.noFailures" : "sources.noMatch")}
                         </div>
                     )}
                 </>

@@ -10,9 +10,10 @@ import {
     platformCtrl,
     matchShortcut,
     mapWithConcurrency,
+    FeedFetchError,
 } from "../utils"
-import { RSSSource, recordSourceFetches, updateUnreadCounts } from "./source"
-import { FeedActionTypes, INIT_FEED, LOAD_MORE, dismissItems } from "./feed"
+import { RSSSource, recordSourceFetches, updateUnreadCounts, type FetchedSource } from "./source"
+import { FeedActionTypes, INIT_FEED, LOAD_MORE, READ_LATER, dismissItems, initFeeds } from "./feed"
 import {
     pushNotification,
     setupAutoFetch,
@@ -51,6 +52,9 @@ export class RSSItem {
     creator?: string
     hasRead: boolean
     starred: boolean
+    readLaterAt?: Date
+    readingProgress?: number
+    fullReadingProgress?: number
     hidden: boolean
     notify: boolean
     autoTranslate?: boolean
@@ -175,6 +179,7 @@ export const MARK_ALL_READ = "MARK_ALL_READ"
 export const MARK_UNREAD = "MARK_UNREAD"
 export const TOGGLE_STARRED = "TOGGLE_STARRED"
 export const TOGGLE_HIDDEN = "TOGGLE_HIDDEN"
+export const SET_READ_LATER = "SET_READ_LATER"
 const CACHE_ITEM = "CACHE_ITEM"
 
 interface FetchItemsAction {
@@ -221,6 +226,7 @@ interface CacheItemAction {
 
 export type ItemActionTypes =
     | FetchItemsAction
+    | { type: typeof SET_READ_LATER; item: RSSItem; itemState: ItemState }
     | MarkReadAction
     | MarkAllReadAction
     | MarkUnreadAction
@@ -273,7 +279,10 @@ export function fetchItemsIntermediate(): ItemActionTypes {
 export async function insertItems(items: RSSItem[]): Promise<RSSItem[]> {
     if (items.length === 0) return []
     items.sort((a, b) => a.date.getTime() - b.date.getTime())
-    const rows = items.map(item => db.items.createRow(item))
+    const rows = items.map(item => db.items.createRow({
+        ...item,
+        readLaterAt: item.readLaterAt ?? null,
+    }))
     return (await db.itemsDB.insert().into(db.items).values(rows).exec()) as RSSItem[]
 }
 
@@ -290,7 +299,7 @@ export function fetchItems(background = false, sids: number[] = null): AppThunk<
             const sources =
                 sids === null
                     ? Object.values(sourcesState).filter(s => {
-                          const last = s.lastFetched ? s.lastFetched.getTime() : 0
+                          const last = s.fetchHealth?.checkedAt ?? s.lastFetched?.getTime() ?? 0
                           return (
                               !s.serviceRef &&
                               (last > timenow || last + (s.fetchFrequency || 0) * 60000 <= timenow)
@@ -313,7 +322,7 @@ export function fetchItems(background = false, sids: number[] = null): AppThunk<
                 }
             )
             const items: RSSItem[] = []
-            const fetched: Pick<RSSSource, "sid" | "url" | "image">[] = []
+            const fetched: FetchedSource[] = []
             results.forEach((result, index) => {
                 const source = sources[index]
                 if (getState().sources[source.sid]?.url !== source.url) return
@@ -322,6 +331,11 @@ export function fetchItems(background = false, sids: number[] = null): AppThunk<
                     items.push(...result.value.items)
                     fetched.push({ sid: source.sid, url: source.url, image: result.value.image })
                 } else {
+                    fetched.push({
+                        sid: source.sid,
+                        url: source.url,
+                        failure: result.reason instanceof FeedFetchError ? result.reason.failure : { kind: "unknown" },
+                    })
                     console.warn(result.reason)
                     dispatch(fetchItemsFailure(source, result.reason))
                 }
@@ -376,7 +390,8 @@ export function markRead(item: RSSItem): AppThunk {
                 .catch(e => console.error("Failed to persist markRead:", e))
             dispatch(markReadDone(item))
             if (item.serviceRef) {
-                dispatch(dispatch(getServiceHooks()).markRead?.(item))
+                const action = dispatch(getServiceHooks()).markRead?.(item)
+                if (action) dispatch(action)
             }
         }
     }
@@ -391,7 +406,7 @@ export function markAllRead(
         const state = getState()
         if (sids === null) {
             const feed = state.feeds[state.page.feedId]
-            if (!feed) return
+            if (!feed || feed._id === READ_LATER) return
             sids = feed.sids
         }
         const action = dispatch(getServiceHooks()).markAllRead?.(sids, date, before)
@@ -431,7 +446,8 @@ export function markUnread(item: RSSItem): AppThunk {
                 .catch(e => console.error("Failed to persist markUnread:", e))
             dispatch(markUnreadDone(item))
             if (item.serviceRef) {
-                dispatch(dispatch(getServiceHooks()).markUnread?.(item))
+                const action = dispatch(getServiceHooks()).markUnread?.(item)
+                if (action) dispatch(action)
             }
         }
     }
@@ -453,10 +469,55 @@ export function toggleStarred(item: RSSItem): AppThunk {
         dispatch(toggleStarredDone(item))
         if (item.serviceRef) {
             const hooks = dispatch(getServiceHooks())
-            if (item.starred) dispatch(hooks.unstar?.(item))
-            else dispatch(hooks.star?.(item))
+            const action = item.starred ? hooks.unstar?.(item) : hooks.star?.(item)
+            if (action) dispatch(action)
         }
     }
+}
+
+const pendingReadLater = new Set<number>()
+
+export function toggleReadLater(item: RSSItem): AppThunk<Promise<void>> {
+    return async (dispatch, getState) => {
+        if (pendingReadLater.has(item._id)) return
+        pendingReadLater.add(item._id)
+        const current = getState().items[item._id] ?? item
+        const readLaterAt = current.readLaterAt ? null : new Date()
+        try {
+            await db.itemsDB
+                .update(db.items)
+                .set(db.items.readLaterAt, readLaterAt)
+                .where(db.items._id.eq(item._id))
+                .exec()
+            dispatch({
+                type: SET_READ_LATER,
+                item: { ...current, readLaterAt },
+                itemState: getState().items,
+            })
+            const { page, feeds } = getState()
+            if (page.feedId === READ_LATER && !feeds[READ_LATER]?.loaded) {
+                await dispatch(initFeeds())
+            }
+        } finally {
+            pendingReadLater.delete(item._id)
+        }
+    }
+}
+
+export function normalizeReadingProgress(value: unknown): number | null {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
+        ? value : null
+}
+
+export async function readReadingProgress(id: number, full: boolean): Promise<number> {
+    const column = full ? db.items.fullReadingProgress : db.items.readingProgress
+    const [item] = await db.itemsDB.select(column).from(db.items).where(db.items._id.eq(id)).exec()
+    return normalizeReadingProgress(item?.[column.getName()]) ?? 0
+}
+
+export async function saveReadingProgress(id: number, full: boolean, progress: number) {
+    const column = full ? db.items.fullReadingProgress : db.items.readingProgress
+    await db.itemsDB.update(db.items).set(column, progress).where(db.items._id.eq(id)).exec()
 }
 
 const toggleHiddenDone = (item: RSSItem): ItemActionTypes => ({
@@ -562,6 +623,14 @@ export function itemReducer(
     switch (action.type) {
         case CACHE_ITEM:
             return { ...state, [action.item._id]: action.item }
+        case SET_READ_LATER:
+            return {
+                ...state,
+                [action.item._id]: {
+                    ...(state[action.item._id] ?? action.item),
+                    readLaterAt: action.item.readLaterAt,
+                },
+            }
         case FETCH_ITEMS:
             switch (action.status) {
                 case ActionStatus.Success: {

@@ -47,10 +47,13 @@
         "maximize": "最大化"
     },
     "menu": {
+        "readLater": "稍後讀",
         "close": "關閉選單",
         "subscriptions": "訂閱源"
     },
     "article": {
+        "readLaterAdd": "加入稍後讀",
+        "readLaterRemove": "移出稍後讀",
         "error": "文章載入失敗",
         "reload": "重新載入",
         "empty": "無文章",
@@ -132,6 +135,26 @@
         }
     },
     "sources": {
+        "discover": "尋找訂閱來源",
+        "discovering": "正在檢查…",
+        "chooseFeed": "選擇訂閱來源",
+        "preview": "近期文章",
+        "previewEmpty": "這個訂閱來源暫時沒有文章。",
+        "noFeeds": "此頁面沒有提供可偵測的 RSS 或 Atom 訂閱來源。",
+        "discoveryFailed": "無法檢查這個網址。",
+        "failedOnly": "只顯示失敗的訂閱來源",
+        "noFailures": "目前沒有檢查失敗的訂閱來源。",
+        "health": "狀態",
+        "healthManaged": "同步服務管理",
+        "healthUnchecked": "尚未檢查",
+        "healthOk": "正常",
+        "healthDetails": "上次檢查 {checked} · 連續失敗 {count} 次",
+        "retry": "重試",
+        "retrySource": "重試 {name}",
+        "healthNetwork": "網路錯誤",
+        "healthParse": "無法解析",
+        "healthUnknown": "檢查失敗",
+        "addStep2": "設定訂閱來源後再加入",
         "serviceWarning": "此處匯入或新增的訂閱源將不會與服務端同步",
         "serviceManaged": "該訂閱源由服務端管理",
         "untitled": "訂閱源",
@@ -152,7 +175,7 @@
         "export": "匯出檔案",
         "rssText": "RSS正文",
         "loadWebpage": "載入網頁",
-        "inputUrl": "輸入URL",
+        "inputUrl": "貼上網頁或 RSS / Atom 連結",
         "badIcon": "圖示不存在或非圖片",
         "badUrl": "請正確輸入URL",
         "urlExists": "已存在相同網址的訂閱源",
@@ -203,6 +226,7 @@
         "test": "測試規則"
     },
     "service": {
+        "backupSignIn": "請重新登入已還原的帳號以繼續同步。",
         "intro": "通過 RSS 服務跨裝置保持同步",
         "select": "選擇服務",
         "suggest": "建議一項新服務",
@@ -223,6 +247,8 @@
         "exportToLite": "匯出至 Fluent Reader Lite"
     },
     "app": {
+        "backupCredentials": "備份會省略 AI 金鑰與同步登入憑證。私人訂閱連結仍會保留。",
+        "cleanupReadLater": "稍後讀中的文章會保留。",
         "cleanup": "清理",
         "cache": "清空快取",
         "cacheSize": "已快取{size}資料",

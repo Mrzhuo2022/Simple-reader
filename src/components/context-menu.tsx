@@ -21,10 +21,11 @@ import {
     RSSItem,
     toggleHidden,
     toggleStarred,
+    toggleReadLater,
     fetchItems,
 } from "../scripts/models/item"
 import { ViewType, ImageCallbackTypes, ViewConfigs } from "../schema-types"
-import { FilterType } from "../scripts/models/feed"
+import { FilterType, READ_LATER } from "../scripts/models/feed"
 import { useAppDispatch, useAppSelector } from "../scripts/reducer"
 import {
     setViewConfigs,
@@ -120,8 +121,8 @@ function ItemContextMenu() {
                     dispatch(markRead(item))
                 }
             },
-            split: true,
-            subMenuProps: {
+            split: feedId !== READ_LATER,
+            subMenuProps: feedId === READ_LATER ? undefined : {
                 items: [
                     {
                         key: "markBelow",
@@ -156,6 +157,15 @@ function ItemContextMenu() {
             },
             onClick: () => {
                 dispatch(toggleStarred(item))
+            },
+        },
+        {
+            key: "toggleReadLater",
+            text: intl.get(item.readLaterAt ? "article.readLaterRemove" : "article.readLaterAdd"),
+            iconProps: { iconName: "Clock" },
+            onClick: () => {
+                void dispatch(toggleReadLater(item))
+                    .catch(error => window.utils.showErrorBox(String(error), ""))
             },
         },
         {
@@ -345,6 +355,7 @@ function ViewContextMenu() {
     const dispatch = useAppDispatch()
     const viewType = useAppSelector(state => state.page.viewType)
     const filter = useAppSelector(state => state.page.filter.type)
+    const readLater = useAppSelector(state => state.page.feedId === READ_LATER)
 
     const menuItems: IContextualMenuItem[] = [
         {
@@ -470,7 +481,9 @@ function ViewContextMenu() {
             onClick: () => dispatch(toggleFilter(FilterType.ShowHidden)),
         },
     ]
-    return <ContextMenuBase menuItems={menuItems} />
+    return <ContextMenuBase menuItems={readLater
+        ? menuItems.filter(item => item.key !== "section_2" && item.key !== "showHidden")
+        : menuItems} />
 }
 
 function GroupContextMenu() {

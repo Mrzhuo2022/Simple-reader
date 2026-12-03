@@ -39,27 +39,83 @@ const SANITIZE_HTML_BODY = `(() => {
 
 /**
  * Injects a thin reading-progress bar pinned to the top of the article webview
- * and wires a passive scroll listener that updates its width. Everything runs
- * inside the webview (no IPC round-trips on scroll). Safe to call repeatedly:
- * it reuses the existing bar if present.
+ * and reports a throttled scroll ratio for documents owned by the reader.
  */
-export function getReadingProgressScript(): string {
+export function getReadingProgressScript(channel?: string, position = 0): string {
     return `(() => {
-        if (document.getElementById('ai-reading-progress')) return true;
-        const bar = document.createElement('div');
+        window.readerProgressCleanup?.();
+        const bar = document.getElementById('ai-reading-progress') || document.createElement('div');
         bar.id = 'ai-reading-progress';
         bar.style.cssText = 'position:fixed;top:0;left:0;height:3px;width:0;z-index:9999;background:var(--primary,#0078d4);transition:width 80ms ease-out;pointer-events:none;';
         document.body.appendChild(bar);
+        const channel = ${JSON.stringify(channel ?? "")};
+        const el = document.scrollingElement || document.documentElement;
+        const vertical = document.body.classList.contains('vertical');
+        const extent = () => vertical ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight;
+        const initial = ${position};
+        if (initial > 0 && extent() > 0) {
+            if (vertical) el.scrollLeft = -extent() * initial;
+            else el.scrollTop = extent() * initial;
+        }
         const update = () => {
-            const el = document.scrollingElement || document.documentElement;
-            const max = el.scrollHeight - el.clientHeight;
-            const pct = max > 0 ? Math.min(100, Math.max(0, (el.scrollTop / max) * 100)) : 0;
-            bar.style.width = pct + '%';
+            const max = extent();
+            const offset = vertical ? -el.scrollLeft : el.scrollTop;
+            const ratio = max > 0 ? Math.min(1, Math.max(0, offset / max)) : 0;
+            bar.style.width = ratio * 100 + '%';
+            return max > 0 ? ratio : null;
         };
-        window.addEventListener('scroll', update, { passive: true });
+        let position = update();
+        let published = position === null ? null : Math.round(position * 1000);
+        let revision = 0;
+        let timer = null;
+        const publish = () => {
+            timer = null;
+            if (position === null) return;
+            const next = Math.round(position * 1000);
+            if (next === published) return;
+            published = next;
+            console.debug(channel + (++revision) + ':' + next);
+        };
+        const onScroll = () => {
+            position = update();
+            if (!channel || timer !== null) return;
+            publish();
+            timer = setTimeout(publish, 200);
+        };
+        window.addEventListener('scroll', onScroll, { passive: true });
         window.addEventListener('resize', update, { passive: true });
-        update();
+        window.addEventListener('pagehide', publishOnExit);
+        function publishOnExit() {
+            if (timer !== null) {
+                clearTimeout(timer);
+                publish();
+            }
+        }
+        window.readerProgressCleanup = () => {
+            publishOnExit();
+            window.removeEventListener('scroll', onScroll);
+            window.removeEventListener('resize', update);
+            window.removeEventListener('pagehide', publishOnExit);
+        };
+        window.readerProgress = channel ? {
+            channel,
+            snapshot: () => {
+                if (timer !== null) clearTimeout(timer);
+                timer = null;
+                position = update();
+                published = position === null ? null : Math.round(position * 1000);
+                return { position, revision: ++revision };
+            },
+        } : null;
         return true;
+    })()`
+}
+
+export function getReadingProgressSnapshotScript(channel: string): string {
+    return `(() => {
+        const progress = window.readerProgress;
+        if (progress?.channel !== ${JSON.stringify(channel)}) return null;
+        return progress.snapshot();
     })()`
 }
 

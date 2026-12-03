@@ -8,6 +8,7 @@ import {
     FeedActionTypes,
     INIT_FEED,
     STARRED,
+    READ_LATER,
 } from "./feed"
 import { getWindowBreakpoint, AppThunk, ActionStatus } from "../utils"
 import { RSSItem, markRead, readItemById, cacheItem } from "./item"
@@ -29,6 +30,7 @@ export enum PageType {
     Sources,
     Page,
     Starred,
+    ReadLater,
 }
 
 interface SelectPageAction {
@@ -129,6 +131,18 @@ export function selectStarred(init = false): AppThunk {
             pageType: PageType.Starred,
             init: init,
         } as PageActionTypes)
+    }
+}
+
+export function selectReadLater(): AppThunk {
+    return (dispatch, getState) => {
+        dispatch({
+            type: SELECT_PAGE,
+            pageType: PageType.ReadLater,
+            keepMenu: getWindowBreakpoint(),
+            filter: getState().page.filter,
+            init: true,
+        })
     }
 }
 
@@ -282,7 +296,10 @@ function applyFilter(filter: FeedFilter): AppThunk {
             filter.type &= ~FilterType.ShowNotStarred
         }
         const oldFilterType = getState().page.filter.type
-        if (filter.type !== oldFilterType) window.settings.setFilterType(filter.type)
+        if (getState().app.menuKey === READ_LATER) {
+            filter.type = (filter.type & (FilterType.Toggles | FilterType.CreatorSearch)) |
+                (oldFilterType & FilterType.Default)
+        } else if (filter.type !== oldFilterType) window.settings.setFilterType(filter.type)
         dispatch(applyFilterDone(filter))
         dispatch(initFeeds(true))
     }
@@ -355,6 +372,8 @@ export function pageReducer(
                         feedId: ALL,
                         itemId: null,
                     }
+                case PageType.ReadLater:
+                    return { ...state, feedId: READ_LATER, itemId: null }
                 case PageType.Sources:
                     return {
                         ...state,
@@ -394,6 +413,7 @@ export function pageReducer(
                         ...state,
                         itemId:
                             state.itemFromFeed && action.feed._id === state.feedId &&
+                            action.feed._id !== READ_LATER &&
                             !action.items.some(item => item._id === state.itemId)
                                 ? null
                                 : state.itemId,

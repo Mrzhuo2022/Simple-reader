@@ -4,7 +4,8 @@ import { IPartialTheme, loadTheme } from "@fluentui/react"
 import locales from "./i18n/_locales"
 import { ThemeSettings } from "../schema-types"
 import intl from "react-intl-universal"
-import { SourceTextDirection } from "./models/source"
+import { SourceTextDirection, type SourceFetchHealth } from "./models/source"
+import { normalizeReadingProgress } from "./models/item"
 
 const lightTheme: IPartialTheme = {
     defaultFontStyle: {
@@ -126,6 +127,25 @@ function backupDate(value: unknown): Date {
     return date
 }
 
+function backupFetchHealth(value: unknown): SourceFetchHealth | null {
+    if (!isRecord(value) || typeof value.checkedAt !== "number" ||
+        !Number.isFinite(new Date(value.checkedAt).getTime()) || value.checkedAt < 0 ||
+        typeof value.failures !== "number" || !Number.isSafeInteger(value.failures) ||
+        value.failures < 0) return null
+    const { checkedAt, failures, failure } = value
+    if (!failures) return { checkedAt, failures }
+    if (isRecord(failure)) {
+        if (failure.kind === "network" || failure.kind === "parse") {
+            return { checkedAt, failures, failure: { kind: failure.kind } }
+        }
+        if (failure.kind === "http" && typeof failure.status === "number" &&
+            Number.isInteger(failure.status) && failure.status >= 100 && failure.status <= 599) {
+            return { checkedAt, failures, failure: { kind: "http", status: failure.status } }
+        }
+    }
+    return { checkedAt, failures, failure: { kind: "unknown" } }
+}
+
 /** Read the line-based NeDB backup without writing to the live legacy database. */
 function readLegacyRows(value: unknown): Record<string, unknown>[] {
     if (typeof value !== "string") throw invalidBackup()
@@ -178,6 +198,7 @@ function prepareBackup(configs: Record<string, unknown>) {
         return db.sources.createRow({
             ...source,
             lastFetched: backupDate(source.lastFetched),
+            fetchHealth: backupFetchHealth(source.fetchHealth),
             openTarget: source.openTarget ?? 0,
             fetchFrequency: source.fetchFrequency ?? 0,
             textDir: source.textDir ?? SourceTextDirection.LTR,
@@ -205,6 +226,9 @@ function prepareBackup(configs: Record<string, unknown>) {
             _id: id,
             date,
             fetchedDate: backupDate(item.fetchedDate ?? date),
+            readLaterAt: item.readLaterAt == null ? null : backupDate(item.readLaterAt),
+            readingProgress: normalizeReadingProgress(item.readingProgress),
+            fullReadingProgress: normalizeReadingProgress(item.fullReadingProgress),
             title: item.title ?? intl.get("nav.untitled"),
             link: item.link ?? "",
             content: item.content ?? "",

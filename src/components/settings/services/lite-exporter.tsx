@@ -21,6 +21,7 @@ type LiteExporterProps = {
 const LEARN_MORE_URL = "https://github.com/yang991178/fluent-reader/wiki/Support#mobile-app"
 
 const LiteExporter: React.FunctionComponent<LiteExporterProps> = props => {
+    if (props.serviceConfigs.needsAuthentication) return null
     let url = "https://hyliu.me/fr2l/?"
     const params = new URLSearchParams()
     switch (props.serviceConfigs.type) {

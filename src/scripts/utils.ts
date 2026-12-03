@@ -145,22 +145,102 @@ export async function decodeFetchResponse(response: Response, isHTML = false) {
     return content
 }
 
-export async function parseRSS(url: string, signal = AbortSignal.timeout(30000)) {
+export type FeedFailure = { kind: "network" | "http" | "parse" | "unknown"; status?: number }
+
+export class FeedFetchError extends Error {
+    constructor(message: string, readonly failure: FeedFailure) {
+        super(message)
+    }
+}
+
+async function fetchFeedResponse(url: string, signal: AbortSignal) {
     let result: Response
     try {
         result = await fetch(url, { credentials: "omit", signal })
     } catch {
-        throw new Error(intl.get("log.networkError"))
+        throw new FeedFetchError(intl.get("log.networkError"), { kind: "network" })
     }
-    if (result && result.ok) {
+    if (!result.ok) {
+        throw new FeedFetchError(result.status + " " + result.statusText, {
+            kind: "http",
+            status: result.status,
+        })
+    }
+    return result
+}
+
+export async function parseRSS(url: string, signal = AbortSignal.timeout(30000)) {
+    const result = await fetchFeedResponse(url, signal)
+    try {
+        return await rssParser.parseString(await decodeFetchResponse(result))
+    } catch {
+        throw new FeedFetchError(intl.get("log.parseError"), { kind: "parse" })
+    }
+}
+
+export type FeedCandidate = { url: string; title: string; articles?: string[] }
+
+function feedPreview(feed: Awaited<ReturnType<typeof parseRSS>>, url: string): FeedCandidate {
+    const dated = feed.items.map(item => ({
+        title: typeof item.title === "string" ? htmlDecode(item.title).trim() : "",
+        date: Date.parse(item.isoDate ?? item.pubDate ?? "") || 0,
+    }))
+    return {
+        url,
+        title: typeof feed.title === "string" ? htmlDecode(feed.title).trim() : "",
+        articles: dated.sort((a, b) => b.date - a.date).slice(0, 3)
+            .map(item => item.title || intl.get("nav.untitled")),
+    }
+}
+
+export async function previewFeed(candidate: FeedCandidate, signal: AbortSignal) {
+    const feed = await parseRSS(candidate.url, AbortSignal.any([signal, AbortSignal.timeout(15000)]))
+    return feedPreview(feed, candidate.url)
+}
+
+export async function discoverFeeds(url: string, signal: AbortSignal): Promise<FeedCandidate[]> {
+    if (!urlTest(url)) throw new Error(intl.get("sources.badUrl"))
+    const response = await fetchFeedResponse(url, AbortSignal.any([signal, AbortSignal.timeout(15000)]))
+    const finalUrl = response.url || url
+    const mime = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
+    const html = mime === "text/html" || mime === "application/xhtml+xml"
+    const content = await decodeFetchResponse(response, html)
+    try {
+        const feed = await rssParser.parseString(content)
+        // Keep the supplied feed URL, including token query parameters used by private feeds.
+        return [feedPreview(feed, url)]
+    } catch {
+        // A website can advertise one or more feeds in its head.
+    }
+    const document = domParser.parseFromString(content, "text/html")
+    const base = document.querySelector("head base[href]")?.getAttribute("href")
+    let baseUrl = finalUrl
+    if (base) {
         try {
-            return await rssParser.parseString(await decodeFetchResponse(result))
+            const resolved = new URL(base, finalUrl).href
+            if (urlTest(resolved)) baseUrl = resolved
         } catch {
-            throw new Error(intl.get("log.parseError"))
+            // Use the response URL when the page declares an invalid base.
         }
-    } else {
-        throw new Error(result.status + " " + result.statusText)
     }
+    const formats = new Set(["application/rss+xml", "application/atom+xml", "application/rdf+xml"])
+    const candidates = new Map<string, FeedCandidate>()
+    for (const link of document.querySelectorAll("head link[rel][type][href]")) {
+        if (!link.getAttribute("rel").toLowerCase().split(/\s+/).includes("alternate")) continue
+        if (!formats.has(link.getAttribute("type").split(";")[0].trim().toLowerCase())) continue
+        try {
+            const href = link.getAttribute("href").trim()
+            if (!href) continue
+            const target = new URL(href, baseUrl)
+            target.hash = ""
+            if (!urlTest(target.href) || candidates.has(target.href)) continue
+            candidates.set(target.href, { url: target.href, title: link.getAttribute("title")?.trim() ?? "" })
+            if (candidates.size === 12) break
+        } catch {
+            // Ignore malformed feed links and keep looking.
+        }
+    }
+    return [...candidates.values()]
 }
 
 export const domParser = new DOMParser()

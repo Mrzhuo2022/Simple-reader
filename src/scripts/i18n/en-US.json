@@ -68,11 +68,14 @@
         "font": "Font"
     },
     "menu": {
+        "readLater": "Read later",
         "starred": "Starred",
         "subscriptions": "Subscriptions",
         "close": "Close"
     },
     "article": {
+        "readLaterAdd": "Save for later",
+        "readLaterRemove": "Remove from Read later",
         "markRead": "Mark as read",
         "markUnread": "Mark as unread",
         "star": "Star",
@@ -153,6 +156,25 @@
         }
     },
     "sources": {
+        "discover": "Find feeds",
+        "discovering": "Checking…",
+        "chooseFeed": "Choose a feed",
+        "preview": "Recent articles",
+        "previewEmpty": "This feed has no articles yet.",
+        "noFeeds": "No RSS or Atom feeds were found on this page.",
+        "discoveryFailed": "Could not check this address.",
+        "failedOnly": "Show failed feeds only",
+        "noFailures": "No feeds with failed checks.",
+        "health": "Status",
+        "healthManaged": "Managed by sync",
+        "healthUnchecked": "Unchecked",
+        "healthOk": "OK",
+        "healthDetails": "Last check {checked} · {count} consecutive failures",
+        "retry": "Retry",
+        "retrySource": "Retry {name}",
+        "healthNetwork": "Network error",
+        "healthParse": "Invalid feed",
+        "healthUnknown": "Check failed",
         "serviceWarning": "Sources imported or added here will not be synced with your service.",
         "serviceManaged": "This source is managed by your service.",
         "untitled": "Source",
@@ -174,7 +196,7 @@
         "export": "Export",
         "rssText": "RSS full text",
         "loadWebpage": "Load webpage",
-        "inputUrl": "Enter URL",
+        "inputUrl": "Paste a website or RSS/Atom URL",
         "badIcon": "Invalid icon",
         "badUrl": "Invalid URL",
         "urlExists": "A source with this URL already exists",
@@ -237,6 +259,7 @@
         "test": "Test rules"
     },
     "service": {
+        "backupSignIn": "Sign in again to resume syncing this restored account.",
         "intro": "Sync across devices with RSS services.",
         "select": "Select a service",
         "suggest": "Suggest a new service",
@@ -257,6 +280,8 @@
         "exportToLite": "Export to Fluent Reader Lite"
     },
     "app": {
+        "backupCredentials": "Backups omit AI keys and sync sign-in credentials. Private feed URLs are included.",
+        "cleanupReadLater": "Articles in Read later are kept.",
         "cleanup": "Clean up",
         "cache": "Clear cache",
         "cacheSize": "Cached {size} of data",

@@ -4,6 +4,7 @@ import { Icon } from "@fluentui/react/lib/Icon"
 import { AppState } from "../scripts/models/app"
 import { ProgressIndicator, IObjectWithKey } from "@fluentui/react"
 import { WindowStateListenerType } from "../schema-types"
+import { READ_LATER } from "../scripts/models/feed"
 
 type NavProps = {
     state: AppState
@@ -260,7 +261,7 @@ class Nav extends React.Component<NavProps, NavState> {
                     >
                         <Icon iconName="Refresh" />
                     </a>
-                    <a
+                    {this.props.state.menuKey !== READ_LATER && <a
                         className="btn"
                         id="mark-all-toggle"
                         onClick={this.props.markAllRead}
@@ -271,7 +272,7 @@ class Nav extends React.Component<NavProps, NavState> {
                         }}
                     >
                         <Icon iconName="InboxCheck" />
-                    </a>
+                    </a>}
                     <a
                         className="btn"
                         id="log-toggle"

@@ -12,7 +12,7 @@ import {
 } from "./source"
 import { RSSItem, ItemActionTypes, FETCH_ITEMS, fetchItems } from "./item"
 import { ActionStatus, AppThunk, getWindowBreakpoint, initTouchBarWithTexts } from "../utils"
-import { INIT_FEEDS, FeedActionTypes, ALL, STARRED, initFeeds } from "./feed"
+import { INIT_FEEDS, FeedActionTypes, ALL, STARRED, READ_LATER, initFeeds } from "./feed"
 import {
     SourceGroupActionTypes,
     UPDATE_SOURCE_GROUP,
@@ -616,6 +616,13 @@ export function appReducer(
                         menu: state.menu && action.keepMenu,
                         menuKey: STARRED,
                         title: intl.get("menu.starred"),
+                    }
+                case PageType.ReadLater:
+                    return {
+                        ...state,
+                        menu: state.menu && action.keepMenu,
+                        menuKey: READ_LATER,
+                        title: intl.get("menu.readLater"),
                     }
                 case PageType.Sources:
                     return {

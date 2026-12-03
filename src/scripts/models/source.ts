@@ -10,6 +10,7 @@ import {
     MyParserItem,
     urlTest,
     mapWithConcurrency,
+    type FeedFailure,
 } from "../utils"
 import {
     RSSItem,
@@ -45,6 +46,12 @@ export interface AddSourceOptions {
     hidden?: boolean
 }
 
+export type SourceFetchHealth = {
+    checkedAt: number
+    failures: number
+    failure?: FeedFailure
+}
+
 export class RSSSource {
     sid: number
     url: string
@@ -62,6 +69,7 @@ export class RSSSource {
     // Used as the cover fallback for audio items that have no per-episode
     // thumbnail. Distinct from iconurl, which is a small favicon.
     image?: string
+    fetchHealth?: SourceFetchHealth
 
     constructor(url: string, name: string = null) {
         this.url = url
@@ -206,11 +214,13 @@ interface UpdateUnreadCountsAction {
     sources: SourceState
 }
 
-type FetchedSource = Pick<RSSSource, "sid" | "url" | "image">
+export type FetchedSource = Pick<RSSSource, "sid" | "url" | "image"> & {
+    failure?: FeedFailure
+}
 
 interface RecordSourceFetchesAction {
     type: typeof RECORD_SOURCE_FETCHES
-    fetched: FetchedSource[]
+    fetched: (FetchedSource & { health: SourceFetchHealth })[]
     lastFetched: Date
 }
 
@@ -379,6 +389,8 @@ export function addSource(
             }
             try {
                 const feed = await RSSSource.fetchMetaData(source)
+                source.lastFetched = new Date()
+                source.fetchHealth = { checkedAt: source.lastFetched.getTime(), failures: 0 }
                 const inserted = await dispatch(insertSource(source))
                 inserted.unreadCount = feed.items.length
                 dispatch(addSourceSuccess(inserted, batch))
@@ -420,12 +432,29 @@ export function updateSourceDone(source: RSSSource): SourceActionTypes {
 }
 
 export function updateSource(source: RSSSource): AppThunk<Promise<void>> {
-    return async dispatch => {
-        const sourceCopy = { ...source }
-        delete sourceCopy.unreadCount
-        const row = db.sources.createRow(sourceCopy)
-        await db.sourcesDB.insertOrReplace().into(db.sources).values([row]).exec()
-        dispatch(updateSourceDone(source))
+    return async (dispatch, getState) => {
+        const current = getState().sources[source.sid]
+        if (!current) return
+        const { unreadCount, ...data } = source
+        const sameUrl = current.url === source.url
+        const changed = Object.entries(data).filter(([key, value]) =>
+            (!sameUrl || !["lastFetched", "fetchHealth", "image"].includes(key)) &&
+            value !== current[key]
+        )
+        if (!changed.length) return
+        const query = db.sourcesDB.update(db.sources)
+            .where(lf.op.and(db.sources.sid.eq(source.sid), db.sources.url.eq(current.url)))
+        for (const [key, value] of changed) {
+            query.set(db.sources[key], value ?? null)
+        }
+        await query.exec()
+        const latest = getState().sources[source.sid]
+        if (!latest || latest.url !== current.url) return
+        dispatch(updateSourceDone({
+            ...latest,
+            ...Object.fromEntries(changed),
+            unreadCount: source.serviceRef === current.serviceRef ? latest.unreadCount : unreadCount,
+        }))
     }
 }
 
@@ -434,18 +463,24 @@ export function recordSourceFetches(fetched: FetchedSource[]): AppThunk<Promise<
         const { sources } = getState()
         const lastFetched = new Date()
         const updates: lf.query.Update[] = []
-        const written: FetchedSource[] = []
-        for (const { sid, url, image } of fetched) {
+        const written: RecordSourceFetchesAction["fetched"] = []
+        for (const { sid, url, image, failure } of fetched) {
             const current = sources[sid]
             if (current?.url !== url) continue
+            const health: SourceFetchHealth = {
+                checkedAt: lastFetched.getTime(),
+                failures: failure ? (current.fetchHealth?.failures ?? 0) + 1 : 0,
+                failure,
+            }
             const query = db.sourcesDB
                 .update(db.sources)
                 .where(lf.op.and(db.sources.sid.eq(sid), db.sources.url.eq(url)))
-                .set(db.sources.lastFetched, lastFetched)
+                .set(db.sources.fetchHealth, health)
+            if (!failure) query.set(db.sources.lastFetched, lastFetched)
             const newImage = current.image ? undefined : image
             if (newImage) query.set(db.sources.image, newImage)
             updates.push(query)
-            written.push({ sid, url, image: newImage })
+            written.push({ sid, url, image: newImage, failure, health })
         }
         if (updates.length === 0) return
         await db.sourcesDB.createTransaction().exec(updates)
@@ -478,7 +513,11 @@ export function updateSourceUrl(source: RSSSource, url: string): AppThunk<Promis
         // Reset lastFetched so the new feed is pulled immediately; if a
         // fetch/sync cycle is already running, the epoch stamp makes the
         // next regular cycle pick this source up anyway.
-        await dispatch(updateSource({ ...source, url: trimmed, lastFetched: new Date(0) }))
+        const current = getState().sources[source.sid]
+        if (!current || current.url === trimmed || current.serviceRef) return
+        await dispatch(updateSource({
+            ...current, url: trimmed, lastFetched: new Date(0), fetchHealth: null, image: null,
+        }))
         const app = getState().app
         if (!app.fetchingItems && !app.syncing) {
             await dispatch(fetchItems(false, [source.sid]))
@@ -634,11 +673,15 @@ export function sourceReducer(
             }
         case RECORD_SOURCE_FETCHES: {
             let nextState = state
-            for (const { sid, url, image } of action.fetched) {
+            for (const { sid, url, image, failure, health } of action.fetched) {
                 const source = state[sid]
                 if (source?.url !== url) continue
                 if (nextState === state) nextState = { ...state }
-                nextState[sid] = { ...source, lastFetched: action.lastFetched }
+                nextState[sid] = {
+                    ...source,
+                    lastFetched: failure ? source.lastFetched : action.lastFetched,
+                    fetchHealth: health,
+                }
                 if (image && !source.image) nextState[sid].image = image
             }
             return nextState

@@ -1,5 +1,6 @@
 import { connect } from "react-redux"
 import intl from "react-intl-universal"
+import lf from "lovefield"
 import { initIntl, saveSettings, setupAutoFetch } from "../../scripts/models/app"
 import * as db from "../../scripts/db"
 import AppTab from "../../components/settings/app"
@@ -25,7 +26,9 @@ const mapDispatchToProps = (dispatch: AppDispatch) => ({
         dispatch(saveSettings())
         const date = new Date()
         date.setTime(date.getTime() - days * 86400000)
-        await db.itemsDB.delete().from(db.items).where(db.items.date.lt(date)).exec()
+        await db.itemsDB.delete().from(db.items)
+            .where(lf.op.and(db.items.date.lt(date), db.items.readLaterAt.isNull()))
+            .exec()
         await dispatch(updateUnreadCounts())
         dispatch(saveSettings())
     },

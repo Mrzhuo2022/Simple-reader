@@ -1,7 +1,13 @@
 import * as React from "react"
 import intl from "react-intl-universal"
 import { renderToString } from "react-dom/server"
-import { RSSItem, isAudioEnclosure } from "../scripts/models/item"
+import {
+    RSSItem,
+    isAudioEnclosure,
+    normalizeReadingProgress,
+    readReadingProgress,
+    saveReadingProgress,
+} from "../scripts/models/item"
 import {
     Stack,
     CommandBarButton,
@@ -37,6 +43,7 @@ interface ArticleProps {
     offsetItem: (offset: number) => void
     toggleHasRead: (item: RSSItem) => void
     toggleStarred: (item: RSSItem) => void
+    toggleReadLater: (item: RSSItem) => void
     toggleHidden: (item: RSSItem) => void
     textMenu: (position: [number, number], text: string, url: string) => void
     imageMenu: (position: [number, number]) => void
@@ -57,6 +64,8 @@ interface ArticleState extends ArticleAIState {
 
 class Article extends React.Component<ArticleProps, ArticleState> {
     private webview: Electron.WebviewTag | null = null
+    private progressSession: { channel: string; id: number; full: boolean; revision: number } | null = null
+    private savingProgress = false
     private aiHandler: ArticleAIHandler | null = null
     private fullContentRequest: AbortController | null = null
     private unmounted: boolean = false
@@ -178,6 +187,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         this.fullContentRequest?.abort()
         if (this.webview) {
             this.webview.removeEventListener("did-stop-loading", this.webviewLoaded)
+            this.webview.removeEventListener("console-message", this.onReadingProgress)
         }
         // Reset global listeners to no-op
         window.utils.addWebviewContextListener(() => {})
@@ -186,7 +196,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         const refocus = document.querySelector(
             `#refocus div[data-iid="${this.props.item._id}"]`
         ) as HTMLElement
-        if (refocus) refocus.focus()
+        if (refocus) refocus.focus({ preventScroll: true })
         this.cleanupAIHandler()
     }
 
@@ -245,12 +255,15 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         if (webview !== this.webview) {
             if (this.webview) {
                 this.webview.removeEventListener("did-stop-loading", this.webviewLoaded)
+                this.webview.removeEventListener("console-message", this.onReadingProgress)
             }
+            this.progressSession = null
             this.webview = webview
             if (webview) {
                 webview.focus()
                 this.setState({ loaded: false, error: false })
                 webview.addEventListener("did-stop-loading", this.webviewLoaded)
+                webview.addEventListener("console-message", this.onReadingProgress)
                 const card = document.querySelector(
                     `#refocus div[data-iid="${this.props.item._id}"]`
                 ) as HTMLElement
@@ -286,7 +299,76 @@ class Article extends React.Component<ArticleProps, ArticleState> {
     }
 
     private injectReadingProgress = async () => {
-        await this.webviewExec(ArticleScripts.getReadingProgressScript())
+        const view = this.webview
+        if (!view) return
+        if (this.state.loadWebpage) {
+            await this.webviewExec(ArticleScripts.getReadingProgressScript())
+            return
+        }
+        const url = view.getURL()
+        if (!url.startsWith("file:") || !new URL(url).pathname.endsWith("/article/article.html")) return
+        const session = {
+            channel: `reader-progress:${crypto.randomUUID()}:`,
+            id: this.props.item._id,
+            full: this.state.loadFull,
+            revision: 0,
+        }
+        this.progressSession = session
+        const [position] = await Promise.all([
+            readReadingProgress(session.id, session.full).catch(error => {
+                console.warn("Failed to read article progress:", error)
+                return 0
+            }),
+            this.webviewExec(ArticleScripts.getWaitForArticleReadyScript()),
+        ])
+        if (this.unmounted || this.webview !== view || this.progressSession !== session ||
+            view.getURL() !== url) return
+        await this.webviewExec(ArticleScripts.getReadingProgressScript(session.channel, position))
+    }
+
+    private onReadingProgress = (event: Electron.ConsoleMessageEvent) => {
+        const session = this.progressSession
+        if (!session || !event.message?.startsWith(session.channel)) return
+        const match = /^(\d+):(\d{1,4})$/.exec(event.message.slice(session.channel.length))
+        if (!match || Number(match[1]) <= session.revision || Number(match[2]) > 1000) return
+        session.revision = Number(match[1])
+        void saveReadingProgress(session.id, session.full, Number(match[2]) / 1000)
+            .catch(error => console.warn("Failed to save article progress:", error))
+    }
+
+    private async withSavedReadingProgress(action: () => void) {
+        if (this.savingProgress) return
+        const session = this.progressSession
+        if (!session) {
+            action()
+            return
+        }
+        this.savingProgress = true
+        try {
+            const snapshot = await this.webviewExec<{ position: number | null; revision: number }>(
+                ArticleScripts.getReadingProgressSnapshotScript(session.channel)
+            )
+            if (this.unmounted || this.progressSession !== session) return
+            const position = normalizeReadingProgress(snapshot?.position)
+            if (position !== null && snapshot.revision > session.revision) {
+                // Ignore older scroll messages that are still in transit.
+                session.revision = snapshot.revision
+                await saveReadingProgress(session.id, session.full, Math.round(position * 1000) / 1000)
+            }
+        } catch (error) {
+            console.warn("Failed to save article progress:", error)
+        } finally {
+            this.savingProgress = false
+        }
+        if (!this.unmounted && this.props.item._id === session.id) action()
+    }
+
+    dismiss = () => {
+        void this.withSavedReadingProgress(this.props.dismiss)
+    }
+
+    offsetItem = (offset: number) => {
+        void this.withSavedReadingProgress(() => this.props.offsetItem(offset))
     }
 
     private webviewLoaded = () => {
@@ -339,8 +421,10 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         if (this.state.loadFull && !this.state.fullContent) {
             void this.loadFull()
         } else if (this.webview) {
-            this.setState({ loaded: false, error: false })
-            this.webview.reload()
+            void this.withSavedReadingProgress(() => {
+                this.setState({ loaded: false, error: false })
+                this.webview?.reload()
+            })
         } else if (this.state.loadFull) {
             this.loadFull().catch(e => console.error("loadFull failed:", e))
         }
@@ -398,17 +482,17 @@ class Article extends React.Component<ArticleProps, ArticleState> {
         if (shortcuts) {
             // Article-level controls
             if (isMatch(shortcuts.articleClose, input)) {
-                this.props.dismiss()
+                this.dismiss()
                 return
             }
             // Everything below is bound to keys the user may be typing.
             if (typing) return
             if (isMatch(shortcuts.prevItem, input)) {
-                this.props.offsetItem(-1)
+                this.offsetItem(-1)
                 return
             }
             if (isMatch(shortcuts.nextItem, input)) {
-                this.props.offsetItem(1)
+                this.offsetItem(1)
                 return
             }
             if (isMatch(shortcuts.articleToggleWeb, input)) {
@@ -442,16 +526,16 @@ class Article extends React.Component<ArticleProps, ArticleState> {
 
         // Fallback to legacy key bindings
         if (typing) {
-            if (input.key === "Escape") this.props.dismiss()
+            if (input.key === "Escape") this.dismiss()
             return
         }
         switch (input.key) {
             case "Escape":
-                this.props.dismiss()
+                this.dismiss()
                 break
             case "ArrowLeft":
             case "ArrowRight":
-                this.props.offsetItem(input.key === "ArrowLeft" ? -1 : 1)
+                this.offsetItem(input.key === "ArrowLeft" ? -1 : 1)
                 break
             case "l":
             case "L":
@@ -606,20 +690,26 @@ class Article extends React.Component<ArticleProps, ArticleState> {
 
     private toggleWebpage = () => {
         if (this.state.loadWebpage) {
-            this.setState({ loadWebpage: false })
+            void this.withSavedReadingProgress(() => this.setState({ loadWebpage: false }))
         } else if (urlTest(this.props.item.link)) {
-            this.fullContentRequest?.abort()
-            this.setState({ loadWebpage: true, loadFull: false })
+            void this.withSavedReadingProgress(() => {
+                this.fullContentRequest?.abort()
+                this.setState({ loadWebpage: true, loadFull: false })
+            })
         }
     }
 
     private toggleFull = () => {
         if (this.state.loadFull) {
-            this.fullContentRequest?.abort()
-            this.setState({ loadFull: false })
+            void this.withSavedReadingProgress(() => {
+                this.fullContentRequest?.abort()
+                this.setState({ loadFull: false })
+            })
         } else if (this.canLoadFullFromUrl()) {
-            this.setState({ loadFull: true, loadWebpage: false })
-            void this.loadFull()
+            void this.withSavedReadingProgress(() => {
+                this.setState({ loadFull: true, loadWebpage: false })
+                void this.loadFull()
+            })
         }
     }
 
@@ -813,6 +903,13 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                         onClick={() => this.props.toggleStarred(this.props.item)}
                     />
                     <CommandBarButton
+                        title={intl.get(this.props.item.readLaterAt ? "article.readLaterRemove" : "article.readLaterAdd")}
+                        ariaLabel={intl.get(this.props.item.readLaterAt ? "article.readLaterRemove" : "article.readLaterAdd")}
+                        className={this.props.item.readLaterAt ? "active" : ""}
+                        iconProps={{ iconName: "Clock" }}
+                        onClick={() => this.props.toggleReadLater(this.props.item)}
+                    />
+                    <CommandBarButton
                         title={intl.get("nav.loadFull")}
                         className={this.state.loadFull ? "active" : ""}
                         iconProps={{ iconName: "RawSource" }}
@@ -853,7 +950,7 @@ class Article extends React.Component<ArticleProps, ArticleState> {
                     <CommandBarButton
                         title={intl.get("close")}
                         iconProps={{ iconName: "BackToWindow" }}
-                        onClick={this.props.dismiss}
+                        onClick={this.dismiss}
                     />
                 </Stack>
             </Stack>

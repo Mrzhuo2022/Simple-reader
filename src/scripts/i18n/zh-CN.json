@@ -68,11 +68,14 @@
         "font": "字体"
     },
     "menu": {
+        "readLater": "稍后读",
         "starred": "收藏",
         "subscriptions": "订阅源",
         "close": "关闭"
     },
     "article": {
+        "readLaterAdd": "加入稍后读",
+        "readLaterRemove": "移出稍后读",
         "markRead": "标为已读",
         "markUnread": "标为未读",
         "star": "标为星标",
@@ -153,6 +156,25 @@
         }
     },
     "sources": {
+        "discover": "查找订阅源",
+        "discovering": "正在检查…",
+        "chooseFeed": "选择订阅源",
+        "preview": "近期文章",
+        "previewEmpty": "这个订阅源暂时没有文章。",
+        "noFeeds": "此页面没有提供可发现的 RSS 或 Atom 订阅源。",
+        "discoveryFailed": "无法检查这个地址。",
+        "failedOnly": "仅显示失败的订阅源",
+        "noFailures": "目前没有检查失败的订阅源。",
+        "health": "状态",
+        "healthManaged": "同步服务管理",
+        "healthUnchecked": "未检查",
+        "healthOk": "正常",
+        "healthDetails": "上次检查 {checked} · 连续失败 {count} 次",
+        "retry": "重试",
+        "retrySource": "重试 {name}",
+        "healthNetwork": "网络错误",
+        "healthParse": "无法解析",
+        "healthUnknown": "检查失败",
         "serviceWarning": "此处导入或添加的订阅源将不会与服务端同步",
         "serviceManaged": "该订阅源由服务端管理",
         "untitled": "订阅源",
@@ -174,7 +196,7 @@
         "export": "导出文件",
         "rssText": "RSS正文",
         "loadWebpage": "加载网页",
-        "inputUrl": "输入URL",
+        "inputUrl": "粘贴网页或 RSS / Atom 链接",
         "badIcon": "图标不存在或非图片",
         "badUrl": "请正确输入URL",
         "urlExists": "已存在相同地址的订阅源",
@@ -237,6 +259,7 @@
         "test": "测试规则"
     },
     "service": {
+        "backupSignIn": "请重新登录已恢复的账号以继续同步。",
         "intro": "通过 RSS 服务跨设备保持同步",
         "select": "选择服务",
         "suggest": "建议一项新服务",
@@ -257,6 +280,8 @@
         "exportToLite": "导出至 Fluent Reader Lite"
     },
     "app": {
+        "backupCredentials": "备份会省略 AI 密钥和同步登录凭据。私人订阅链接仍会保留。",
+        "cleanupReadLater": "稍后读中的文章会保留。",
         "cleanup": "清理",
         "cache": "清空缓存",
         "cacheSize": "已缓存{size}数据",

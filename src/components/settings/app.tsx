@@ -282,6 +282,7 @@ class AppTab extends React.Component<AppTabProps, AppTabState> {
             )}
 
             <Label>{intl.get("app.cleanup")}</Label>
+            <span className="settings-hint">{intl.get("app.cleanupReadLater")}</span>
             <Stack horizontal>
                 <Stack.Item grow>
                     <Dropdown
@@ -336,6 +337,7 @@ class AppTab extends React.Component<AppTabProps, AppTabState> {
                     />
                 </Stack.Item>
             </Stack>
+            <span className="settings-hint">{intl.get("app.backupCredentials")}</span>
         </div>
     )
 }

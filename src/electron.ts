@@ -4,6 +4,7 @@ import { store, setAIConfigs } from "./main/settings"
 import performUpdate from "./main/update-scripts"
 import { WindowManager } from "./main/window"
 import { TrayManager } from "./main/tray"
+import { restoreBackupSettings } from "./main/backup-settings"
 
 // 禁用GPU缓存以避免缓存权限错误
 app.commandLine.appendSwitch("disable-gpu-shader-disk-cache")
@@ -143,36 +144,10 @@ function main() {
         // menu.
     })
 
-    // Keep internal keys such as the updater cache out of imported settings.
-    const IMPORTABLE_KEYS: (keyof SchemaTypes)[] = [
-        "version",
-        "theme",
-        "pac",
-        "pacOn",
-        "view",
-        "locale",
-        "sourceGroups",
-        "fontSize",
-        "fontFamily",
-        "menuOn",
-        "fetchInterval",
-        "searchEngine",
-        "serviceConfigs",
-        "filterType",
-        "listViewConfigs",
-        "shortcuts",
-        "closeToTray",
-    ]
-
     ipcMain.handle("import-all-settings", (_, configs: SchemaTypes) => {
         const previous = store.store
         try {
-            store.store = Object.fromEntries(
-                IMPORTABLE_KEYS.filter(key => Object.hasOwn(configs, key)).map(key => [
-                    key,
-                    configs[key],
-                ])
-            ) as SchemaTypes
+            store.store = restoreBackupSettings(configs, previous)
             // The renderer has already converted any imported NeDB data.
             store.set("useNeDB", false)
             if (Object.hasOwn(configs, "aiConfigs")) {
@@ -185,7 +160,12 @@ function main() {
                 ) {
                     throw new Error("Invalid AI settings in backup")
                 }
-                setAIConfigs(configs.aiConfigs)
+                const aiConfigs = configs.aiConfigs
+                const localKey = aiConfigs.baseUrl && aiConfigs.baseUrl === previous.aiConfigs?.baseUrl
+                    ? previous.aiConfigs.apiKey
+                    : ""
+                const apiKey = aiConfigs.apiKey || localKey
+                setAIConfigs({ ...aiConfigs, apiKey })
             }
             performUpdate(store)
             nativeTheme.themeSource = store.get("theme", ThemeSettings.Default)

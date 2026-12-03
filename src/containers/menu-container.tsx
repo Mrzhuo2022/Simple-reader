@@ -8,6 +8,7 @@ import { SourceGroup } from "../schema-types"
 import {
     selectAllArticles,
     selectStarred,
+    selectReadLater,
     selectSources,
     toggleSearch,
 } from "../scripts/models/page"
@@ -43,6 +44,10 @@ const mapDispatchToProps = dispatch => ({
     },
     selectStarred: () => {
         dispatch(selectStarred(true))
+        dispatch(initFeeds())
+    },
+    selectReadLater: () => {
+        dispatch(selectReadLater())
         dispatch(initFeeds())
     },
     selectSourceGroup: (group: SourceGroup, menuKey: string) => {

@@ -2,6 +2,7 @@ import * as React from "react"
 import { FeedContainer } from "../containers/feed-container"
 import { Icon, FocusTrapZone } from "@fluentui/react"
 import ArticleContainer from "../containers/article-container"
+import type Article from "./article"
 import { ViewType } from "../schema-types"
 import ArticleSearch from "./utils/article-search"
 
@@ -18,9 +19,16 @@ type PageProps = {
 }
 
 class Page extends React.Component<PageProps> {
+    private article = React.createRef<Article>()
+
+    dismissItem = () => {
+        if (this.article.current) this.article.current.dismiss()
+        else this.props.dismissItem()
+    }
     offsetItem = (event: React.MouseEvent, offset: number) => {
         event.stopPropagation()
-        this.props.offsetItem(offset)
+        if (this.article.current) this.article.current.offsetItem(offset)
+        else this.props.offsetItem(offset)
     }
     prevItem = (event: React.MouseEvent) => this.offsetItem(event, -1)
     nextItem = (event: React.MouseEvent) => this.offsetItem(event, 1)
@@ -46,10 +54,10 @@ class Page extends React.Component<PageProps> {
                         ignoreExternalFocusing={true}
                         isClickableOutsideFocusTrap={true}
                         className="article-container"
-                        onClick={this.props.dismissItem}
+                        onClick={this.dismissItem}
                     >
                         <div className="article-wrapper" onClick={e => e.stopPropagation()}>
-                            <ArticleContainer itemId={this.props.itemId} />
+                            <ArticleContainer ref={this.article} itemId={this.props.itemId} />
                         </div>
                         {this.props.itemFromFeed && (
                             <>
@@ -84,7 +92,7 @@ class Page extends React.Component<PageProps> {
                         </div>
                         {this.props.itemId ? (
                             <div className="side-article-wrapper">
-                                <ArticleContainer itemId={this.props.itemId} />
+                                <ArticleContainer ref={this.article} itemId={this.props.itemId} />
                             </div>
                         ) : (
                             <div className="side-logo-wrapper">
